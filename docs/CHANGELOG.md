@@ -1,5 +1,16 @@
 # 변경 이력 (Changelog)
 
+## 미출시 (정적 감사 후속 — 안전성/UX 8건 수정: B1~B4, B7, B8, B9, B11)
+
+- **B1 `installer/boot_hook_v1.sh`**: `RESET_GCS_WATCHDOG` 마커를 처리한 뒤 `.done`으로 개명(이미 `.done`이 있으면 타임스탬프 부여)해 잔존 마커가 3-Strike 워치독을 영구 무력화하지 않도록 수정. `/navi`가 ro면 일시 `remount,rw` 후 반드시 `remount,ro` 복원
+- **B2 `installer/post_boot_v1.sh`**: +35초 워치독 헬스체크에 `AppProjection` 생존 확인 추가(`/proc/<pid>/exe`가 `.real/AppProjection`인지 확인해 래퍼 셸 오탐 방지)
+- **B3 `installer/install_gcs_v1.sh` + `tools/build_sd_*.py`**: `boot_hook_v1.sh`·`post_boot_v1.sh`도 Step 1 MD5 검증 대상에 포함(20 → 22개), 빌더가 렌더된 두 스크립트의 MD5를 주입(빌드 종속 변수 5 → 7개)
+- **B4 `installer/install_gcs_v1.sh`**: `rc.sysinit` `mv` 반환값 확인 — 실패 시 에러 로그, `remount,ro` 복원 후 `exit 1`; `sync`·`remount,ro` 결과도 로그에 기록
+- **B7 `installer/install_gcs_v1.sh`**: 락 획득 직후 `trap ... 0`으로 모든 종료 경로에서 `/tmp/dh_gcs_v1_install.lock` 정리(이미 실행 중인 다른 인스턴스의 락은 건드리지 않음)
+- **B8 `installer/install_gcs_v1.sh`**: 라이브 업그레이드 시 SD에 `AA_DPI.txt`가 없으면 기존 `$OV/aa_dpi.conf`를 새 스테이징으로 보존
+- **B9 `installer/AppUpgrade`**: 설치 실패(exit code ≠ 0) 시 600초 대신 20초만 대기 후 AppUpgrade 해제
+- **B11 `src/hud_bridge/navi_tbt_guard.c`**: `/tmp/navi_tbt_guard.log`에 512 KiB 상한 — 초과 시 raw `lseek`/`ftruncate` syscall로 truncate 후 재사용(libc·새 외부 심볼 없음)
+
 ## v1.2.2 (버그 제보 양식 + 주행 중 진단 로그 수집 + GUI 로그 묶기)
 
 - **GitHub Issue Forms (`.github/ISSUE_TEMPLATE/`) 추가**

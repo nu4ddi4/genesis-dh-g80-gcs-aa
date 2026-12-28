@@ -83,6 +83,33 @@ fi
 if has_navi_marker "RESET_GCS_WATCHDOG" "reset_gcs_watchdog"; then
     echo "0" > "$OV/.boot_fail_count" 2>/dev/null || true
     sync
+    klog "RESET_GCS_WATCHDOG detected; watchdog counter reset to 0."
+
+    # One-shot: retire the marker once it has been honoured so a file left on the SD card
+    # cannot keep the 3-strike watchdog disabled on every later boot.
+    # /navi (vfat SD) is normally mounted read-only: remount rw only for the rename, always restore ro.
+    if mount -n -o remount,rw /navi 2>/dev/null || mount -o remount,rw /navi 2>/dev/null; then
+        RST_TS=$(date +%Y%m%d_%H%M%S 2>/dev/null)
+        [ -n "$RST_TS" ] || RST_TS="$$"
+        for rf in /navi/RESET_GCS_WATCHDOG /navi/RESET_GCS_WATCHDOG.txt /navi/RESET_GCS_WATCHDOG.TXT /navi/reset_gcs_watchdog /navi/reset_gcs_watchdog.txt; do
+            [ -e "$rf" ] || continue
+            RF_DST="${rf}.done"
+            if [ -e "$RF_DST" ]; then
+                RF_DST="${RF_DST}.${RST_TS}"
+            fi
+            if [ -e "$RF_DST" ]; then
+                RF_DST="${RF_DST}.$$"
+            fi
+            if ! mv "$rf" "$RF_DST" 2>/dev/null; then
+                rm -f "$rf" 2>/dev/null || true
+            fi
+        done
+        sync
+        mount -n -o remount,ro /navi 2>/dev/null || mount -o remount,ro /navi 2>/dev/null || true
+        klog "RESET_GCS_WATCHDOG retired (.done) and /navi remounted read-only."
+    else
+        klog "WARNING: /navi remount rw failed; RESET_GCS_WATCHDOG left in place (will reset again next boot)."
+    fi
 fi
 
 # 3. SAFETY LAYER 3: 3-Strike Automatic Boot-Loop Watchdog

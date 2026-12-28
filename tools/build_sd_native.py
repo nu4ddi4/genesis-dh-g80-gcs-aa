@@ -310,6 +310,11 @@ def render_install_scripts(
         if os.name != "nt":
             dst.chmod(0o755)
 
+    # Hash the exact rendered hook scripts written to the SD card and inject those
+    # MD5s into install_gcs_v1.sh so the installer verifies them before use.
+    boot_hook_md5 = md5_file(out_dir / "boot_hook_v1.sh")
+    post_boot_md5 = md5_file(out_dir / "post_boot_v1.sh")
+
     inst_txt = (inst_dir / "install_gcs_v1.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
     replacements = {
         "MD5_G80_OVERLAY_TAR": md5_map["g80_overlay.tar"],
@@ -317,6 +322,8 @@ def render_install_scripts(
         "MD5_G80_MANUAL_TAR": md5_map["g80_manual_v16.tar"],
         "MD5_AA_HUD_BRIDGE_SO": md5_map["libaa_hud_bridge.so"],
         "MD5_NAVI_TBT_GUARD_SO": md5_map["libnavi_tbt_guard.so"],
+        "MD5_BOOT_HOOK_SH": boot_hook_md5,
+        "MD5_POST_BOOT_SH": post_boot_md5,
     }
     for var, val in replacements.items():
         pat = re.compile(rf'^{var}="[0-9a-f]{{32}}"$', re.MULTILINE)
@@ -393,23 +400,23 @@ def self_verify_20_payloads(out_dir: Path, log: Callable[[str], None]) -> None:
         if want.startswith("$"):
             want = vars_map[want[1:]]
         checks.append((fname, want))
-    if len(checks) != 20:
-        raise RuntimeError(f"Expected 20 verify_md5 entries, found {len(checks)}")
+    if len(checks) != 22:
+        raise RuntimeError(f"Expected 22 verify_md5 entries, found {len(checks)}")
 
     bad = 0
     for idx, (fname, want) in enumerate(checks, 1):
         p = out_dir / fname
         if not p.is_file():
-            log(f"  [{idx:2d}/20] MISSING {fname}")
+            log(f"  [{idx:2d}/22] MISSING {fname}")
             bad += 1
             continue
         got = md5_file(p)
         ok = got == want
         if not ok:
             bad += 1
-        log(f"  [{idx:2d}/20] {'PASS' if ok else 'FAIL'} {fname:32s} {got}")
+        log(f"  [{idx:2d}/22] {'PASS' if ok else 'FAIL'} {fname:32s} {got}")
     if bad != 0:
-        raise RuntimeError(f"Payload verification failed: {bad}/20 mismatches")
+        raise RuntimeError(f"Payload verification failed: {bad}/22 mismatches")
 
 
 def run_build(
@@ -527,7 +534,7 @@ def run_build(
         "libaa_hud_bridge.so": hud_md5,
         "libnavi_tbt_guard.so": guard_md5,
     }
-    report(92, "[6/6] Rendering installer scripts & verifying all 20 payload MD5s...")
+    report(92, "[6/6] Rendering installer scripts & verifying all 22 payload MD5s...")
     render_install_scripts(root, out_dir, md5_map, aa_dpi, lambda m: report(94, m))
     self_verify_20_payloads(out_dir, lambda m: report(98, m))
     report(100, f"SUCCESS! Ready to copy all files in '{out_dir}' to your DH SD card root.")

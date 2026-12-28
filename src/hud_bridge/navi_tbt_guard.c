@@ -46,9 +46,11 @@ extern void *dlopen(const char *filename, int flag);
 #define __NR_write         4
 #define __NR_open          5
 #define __NR_close         6
+#define __NR_lseek         19
 #define __NR_getpid        20
 #define __NR_gettimeofday  78
 #define __NR_readlink      85
+#define __NR_ftruncate     93
 
 #define O_RDONLY           0
 #define O_WRONLY           01
@@ -59,6 +61,10 @@ extern void *dlopen(const char *filename, int flag);
 #define PF_CAN             29
 
 #define LOG_PATH           "/tmp/navi_tbt_guard.log"
+/* /tmp is tmpfs: cap the guard log so long AA drives cannot eat RAM */
+#define LOG_MAX_BYTES      524288   /* 512 KiB */
+#define SEEK_SET_C         0
+#define SEEK_END_C         2
 #define FLAG_PATH          "/tmp/aa_nav_active"
 #define COMPASS_PATH       "/tmp/oem_compass"
 #define SEARCH_PATH        "/tmp/oem_searching"
@@ -208,11 +214,20 @@ static char *put_ts(char *p) {
     return p;
 }
 
-/* Raw-syscall logger (never calls libc write() -> zero recursion) */
+/* Raw-syscall logger (never calls libc write() -> zero recursion).
+ * The log lives on /tmp (tmpfs). Once it would grow past LOG_MAX_BYTES it is
+ * truncated back to 0 and re-used, so a long drive with AA active cannot
+ * consume unbounded RAM. Raw lseek/ftruncate syscalls only - no libc. */
 static void log_line(const char *buf, i32 len) {
     if (len <= 0) return;
-    i32 fd = sys3(__NR_open, (i32)LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    i32 fd = sys3(__NR_open, (i32)LOG_PATH, O_WRONLY | O_CREAT, 0666);
     if (fd < 0) return;
+    i32 end = sys3(__NR_lseek, fd, 0, SEEK_END_C);
+    if (end < 0 || end + len > LOG_MAX_BYTES) {
+        sys2(__NR_ftruncate, fd, 0);
+        end = 0;
+    }
+    if (end > 0) sys3(__NR_lseek, fd, end, SEEK_SET_C);
     sys3(__NR_write, fd, (i32)buf, len);
     sys1(__NR_close, fd);
 }

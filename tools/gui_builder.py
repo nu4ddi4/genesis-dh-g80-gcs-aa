@@ -295,11 +295,11 @@ class BuilderApp(tk.Tk):
             elif kind == "done":
                 self._running = False
                 self.build_btn.configure(state="normal")
-                self.status_var.set("완료! (20/20 MD5 검증 통과)")
+                self.status_var.set("완료! (22/22 MD5 검증 통과)")
                 out_path = Path(str(payload))
                 if messagebox.askyesno(
                     "생성 완료",
-                    f"SD 카드 패키지 생성 및 20/20 MD5 검증이 완료되었습니다!\n\n{out_path}\n\n지금 출력 폴더를 열까요?",
+                    f"SD 카드 패키지 생성 및 22/22 MD5 검증이 완료되었습니다!\n\n{out_path}\n\n지금 출력 폴더를 열까요?",
                 ):
                     open_folder(out_path)
             elif kind == "error":
