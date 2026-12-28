@@ -144,7 +144,7 @@ SD 카드 최상위에 빈 파일을 넣고 재부팅(또는 리셋)하면 화�
 | :--- | :--- |
 | `DISABLE_GCS` | 오버레이를 건너뛰고 **순정 DH**로 임시 부팅 (오버레이 유지) |
 | `UNINSTALL_GCS` | `/etc/rc.d/rc.sysinit` 원본 복원 + `/usr_data/dh_gcs_v1` 완전 삭제 후 **공장 순정 원복** |
-| `RESET_GCS_WATCHDOG` | 자동 복구 카운터(`.boot_fail_count`)를 0으로 초기화 |
+| `RESET_GCS_WATCHDOG` | 자동 복구 카운터(`.boot_fail_count`)를 0으로 초기화한 뒤 마커를 `.done`으로 개명(1회성) |
 | `GCS_DIAG` | 콜드부팅 진단 스냅샷을 `proj_logs/v1_cold_boot_diag.txt`에 저장 |
 
 자세한 내용은 [docs/SAFETY_AND_RECOVERY.md](docs/SAFETY_AND_RECOVERY.md)를 참고하세요.

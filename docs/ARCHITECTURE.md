@@ -11,7 +11,7 @@
               ├── 0. 원자적 업데이트 스왑 (_new -> dh_gcs_v1)
               ├── 1. UNINSTALL_GCS 감지 시 원본 복원 & 완전 삭제
               ├── 2. DISABLE_GCS 감지 시 오버레이 생략 (순정 DH 부팅)
-              ├── 3. 3-Strike Watchdog (.boot_fail_count >= 3 시 순정 DH 부팅)
+              ├── 3. 3-Strike Watchdog (`.boot_phase` + `.boot_fail_count`; +35초 헬스체크 전 빠른 시동 OFF 는 스트라이크 제외, 3회 실패 시 순정 DH)
               ├── 4. /tmp 교차 프로세스 상태 파일 초기화
               ├── 5. mount --bind 오버레이 적용:
               │      /usr_data/dh_gcs_v1/app          -> /app
@@ -21,7 +21,7 @@
               │      /usr_data/dh_gcs_v1/g80_src/etc/xorg.conf.gcs (FreezeFB=0) -> xorg.conf
               │      /usr_data/dh_gcs_v1/AppNavi.wrap -> /navi/Bin/AppNavi
               └── 6. 비동기 post_boot.sh 실행 (mdnsd, AppNavi 바인드 재시도, ALSA keepalive,
-                     renice -5 균등 우선순위, +35s 헬스체크 & Watchdog 리셋, 선택적 GCS_DIAG)
+                     renice -5 균등 우선순위, +35s 헬스체크(UISH/dhavn_wm/AppProjection) & Watchdog 리셋, 선택적 GCS_DIAG)
 ```
 
 - 순정 `/app`, `/usr`, `/lib`, `/boot`, BIOS, MICOM, I-BOX, SD 카드 내 순정 `BIN/APPNAVI`는 **절대 덮어쓰지 않습니다**.

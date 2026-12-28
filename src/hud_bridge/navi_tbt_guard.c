@@ -8,7 +8,8 @@
  * Behavior:
  *   1. readlink("/proc/self/exe") -> "/navi/Bin/AppNavi" (so APPNAVI_v24's path check succeeds
  *      even when exec'd from /tmp/navi_real/AppNavi).
- *   2. Verifies APPNAVI_v24 in constructor (actual exe name + exact bytes at 0x08070240).
+ *   2. Verifies APPNAVI_v24 in constructor (actual exe name + exact bytes at 0x08070240),
+ *      after confirming via raw-syscall /proc/self/maps parsing that 0x08070240 is mapped readable.
  *   3. Hooks AppEngineBase::NotifyUISHCommon(Event&): on EVT_SET_ROUTE_GUIDE (0xafd) cmd==1,
  *      immediately unmutes APPNAVI_v24's CarPlay/AA TTS flag (main_app + 0x330 = 1) BEFORE
  *      forwarding to UISH, eliminating the 500-1000ms race that muted initial route/toll TTS.
@@ -46,9 +47,11 @@ extern void *dlopen(const char *filename, int flag);
 #define __NR_write         4
 #define __NR_open          5
 #define __NR_close         6
+#define __NR_lseek         19
 #define __NR_getpid        20
 #define __NR_gettimeofday  78
 #define __NR_readlink      85
+#define __NR_ftruncate     93
 
 #define O_RDONLY           0
 #define O_WRONLY           01
@@ -59,6 +62,11 @@ extern void *dlopen(const char *filename, int flag);
 #define PF_CAN             29
 
 #define LOG_PATH           "/tmp/navi_tbt_guard.log"
+/* /tmp is tmpfs: cap the guard log so long AA drives cannot eat RAM */
+#define LOG_MAX_BYTES      524288   /* 512 KiB */
+#define SEEK_SET_C         0
+#define SEEK_END_C         2
+#define MAPS_PATH          "/proc/self/maps"
 #define FLAG_PATH          "/tmp/aa_nav_active"
 #define COMPASS_PATH       "/tmp/oem_compass"
 #define SEARCH_PATH        "/tmp/oem_searching"
@@ -208,11 +216,20 @@ static char *put_ts(char *p) {
     return p;
 }
 
-/* Raw-syscall logger (never calls libc write() -> zero recursion) */
+/* Raw-syscall logger (never calls libc write() -> zero recursion).
+ * The log lives on /tmp (tmpfs). Once it would grow past LOG_MAX_BYTES it is
+ * truncated back to 0 and re-used, so a long drive with AA active cannot
+ * consume unbounded RAM. Raw lseek/ftruncate syscalls only - no libc. */
 static void log_line(const char *buf, i32 len) {
     if (len <= 0) return;
-    i32 fd = sys3(__NR_open, (i32)LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    i32 fd = sys3(__NR_open, (i32)LOG_PATH, O_WRONLY | O_CREAT, 0666);
     if (fd < 0) return;
+    i32 end = sys3(__NR_lseek, fd, 0, SEEK_END_C);
+    if (end < 0 || end + len > LOG_MAX_BYTES) {
+        sys2(__NR_ftruncate, fd, 0);
+        end = 0;
+    }
+    if (end > 0) sys3(__NR_lseek, fd, end, SEEK_SET_C);
     sys3(__NR_write, fd, (i32)buf, len);
     sys1(__NR_close, fd);
 }
@@ -455,6 +472,80 @@ static void enable_appnavi_tts_now(const char *reason) {
     }
 }
 
+/* Raw-syscall /proc/self/maps readable-range check (B13).
+ * 0x08070240 must only be dereferenced when this process actually maps it readable
+ * (a different firmware layout or foreign binary may leave that address unmapped).
+ * Fixed stack buffers only: no malloc, no libc calls. */
+static i32 hex_digit_val(char c) {
+    if (c >= '0' && c <= '9') return (i32)(c - '0');
+    if (c >= 'a' && c <= 'f') return (i32)(c - 'a') + 10;
+    if (c >= 'A' && c <= 'F') return (i32)(c - 'A') + 10;
+    return -1;
+}
+
+/* Parse one /proc/self/maps line: "<start>-<end> <perms> ..."
+ * Return 1 if [addr, addr+size) lies inside this mapping and perms start with 'r'. */
+static i32 maps_line_matches(const char *line, u32 len, u32 addr, u32 size) {
+    u32 i = 0;
+    u32 start = 0;
+    u32 end = 0;
+    u32 end_digits = 0;
+    i32 d;
+    if (len < 12U) return 0;
+    while (i < len) {
+        d = hex_digit_val(line[i]);
+        if (d < 0) break;
+        start = (start << 4) | (u32)d;
+        i++;
+    }
+    if (i == 0U || i >= len || line[i] != '-') return 0;
+    i++;
+    while (i < len) {
+        d = hex_digit_val(line[i]);
+        if (d < 0) break;
+        end = (end << 4) | (u32)d;
+        i++;
+        end_digits++;
+    }
+    if (end_digits == 0U || i >= len || line[i] != ' ') return 0;
+    i++;
+    if (i >= len || line[i] != 'r') return 0;      /* readable mapping only */
+    if (end <= start) return 0;
+    if (addr < start) return 0;
+    if (addr - start >= end - start) return 0;
+    if (size > (end - start) - (addr - start)) return 0;
+    return 1;
+}
+
+static i32 is_range_readable(u32 addr, u32 size) {
+    char rbuf[512];
+    char line[256];
+    u32 linelen = 0;
+    i32 fd = sys3(__NR_open, (i32)MAPS_PATH, O_RDONLY, 0);
+    i32 found = 0;
+    if (fd < 0) return 0;
+    for (;;) {
+        i32 n = sys3(__NR_read, fd, (i32)rbuf, (i32)sizeof(rbuf));
+        i32 i;
+        if (n <= 0) break;
+        for (i = 0; i < n; i++) {
+            char c = rbuf[i];
+            if (c == '\n') {
+                if (linelen > 0U && maps_line_matches(line, linelen, addr, size)) {
+                    found = 1;
+                    break;
+                }
+                linelen = 0;
+            } else if (linelen < (u32)sizeof(line) - 1U) {
+                line[linelen++] = c;
+            }
+        }
+        if (found) break;
+    }
+    sys1(__NR_close, fd);
+    return found;
+}
+
 __attribute__((constructor))
 static void navi_tbt_guard_init(void) {
     resolve_base_syms();
@@ -471,11 +562,14 @@ static void navi_tbt_guard_init(void) {
                        str_ends_with(exe, (u32)n, "/test_guard_real_dbus_filter"));
         if (is_appnavi) {
             g_guard_enabled = 1;
-            /* EnableCarplayNaviSound @ 0x08070240: 55 89 e5 8b 45 08 c7 80 30 03 00 00 ... */
-            u32 sig0 = *(const u32 *)0x08070240U;
-            u32 sig1 = *(const u32 *)0x08070246U;
-            if (sig0 == 0x8be58955U && sig1 == 0x033080c7U) {
-                g_appnavi_v24_verified = 1;
+            /* EnableCarplayNaviSound @ 0x08070240: 55 89 e5 8b 45 08 c7 80 30 03 00 00 ...
+             * Read the signature only when /proc/self/maps says 0x08070240..+10 is mapped readable (B13). */
+            if (is_range_readable(0x08070240U, 10U)) {
+                u32 sig0 = *(const u32 *)0x08070240U;
+                u32 sig1 = *(const u32 *)0x08070246U;
+                if (sig0 == 0x8be58955U && sig1 == 0x033080c7U) {
+                    g_appnavi_v24_verified = 1;
+                }
             }
         } else if (is_test) {
             g_guard_enabled = 1;

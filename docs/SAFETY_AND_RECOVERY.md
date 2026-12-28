@@ -15,10 +15,11 @@
 - 기존 `v1.0`/`v1.1` 설치 차량을 새 버전으로 업그레이드할 때도 이 스위치를 사용합니다.
 
 ### Layer 3: 3-Strike 자동 부팅 루프 방지 (Watchdog)
-- `boot_hook.sh`는 부팅 시마다 `/usr_data/dh_gcs_v1/.boot_fail_count`를 1 증가시킵니다.
-- `post_boot.sh`가 부팅 후 +35초 시점에 `UIStateManagerDaemon`과 `dhavn_wm`이 정상 실행 중인지 확인하고, 정상이면 카운터를 `0`으로 리셋합니다.
+- `boot_hook.sh`는 부팅 시마다 `/usr_data/dh_gcs_v1/.boot_phase`(이전 부팅이 어디까지 갔는지: `boot`/`alive`/`ok`/`fail`)를 확인한 뒤 `.boot_fail_count`를 갱신합니다. +35초 헬스체크까지 가지 못한 채 시동이 꺼진 `alive` 부팅은 실패로 세지 않고, +35초 헬스체크에 실패(`fail`)했거나 `post_boot.sh`가 시작되지 않은(`boot`) 부팅만 1회 실패로 카운트합니다.
+- `post_boot.sh`는 시작 직후 `.boot_phase=alive`를 기록하고, 부팅 후 +35초 시점에 `UIStateManagerDaemon`, `dhavn_wm`, `AppProjection`(실제 실행 파일 `.real/AppProjection`인지 확인, `readlink` 불가 시 `pidof` 폴백)이 정상 실행 중인지 확인해 정상이면 카운터를 `0`으로 리셋(`.boot_phase=ok`), 실패하면 `.boot_phase=fail`을 기록합니다.
 - 만약 3회 연속 정상 부팅에 실패하면 **4번째 부팅부터 자동으로 오버레이를 건너뛰고 순정 DH로 부팅**합니다.
-- 원인 해결 후 SD 카드 최상위에 빈 파일 `RESET_GCS_WATCHDOG`를 넣고 재부팅하면 카운터가 다시 `0`으로 초기화됩니다.
+- `.boot_fail_count` 쓰기가 실패하면(예: `/usr_data` 가득 참) `klog` 경고와 함께 `/tmp/dh_gcs_v1_counter_write_failed`를 기록합니다.
+- 원인 해결 후 SD 카드 최상위에 빈 파일 `RESET_GCS_WATCHDOG`를 넣고 재부팅하면 카운터가 다시 `0`으로 초기화되고, 마커는 `.done`으로 개명되어 1회만 동작합니다.
 
 ## 2. 기존 `v1.0` / `v1.1` → 신규 버전 업그레이드 주의사항
 

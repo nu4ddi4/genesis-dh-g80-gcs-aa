@@ -13,6 +13,11 @@ klog() {
     echo "dh_gcs_v1_post: $1" > /dev/kmsg 2>/dev/null || true
 }
 
+# Record that post_boot actually started (B5). boot_hook treats a boot that was powered off after
+# this point but before the +35s health check as a quick ignition cycle (phase=alive), not a failure.
+echo "alive" > "$OV/.boot_phase" 2>/dev/null || true
+sync
+
 # 1. Start mdnsd (loopback up first)
 ifconfig lo 127.0.0.1 up 2>/dev/null || true
 mkdir -p /var/run 2>/dev/null || true
@@ -75,13 +80,27 @@ boost_prio
 
 UISH_PID=$(pidof UIStateManagerDaemon 2>/dev/null)
 WM_PID=$(pidof dhavn_wm 2>/dev/null)
-if [ -n "$UISH_PID" ] && [ -n "$WM_PID" ]; then
+# The /app/bin/AppProjection path is only a tiny /bin/sh wrapper that exec's .real/AppProjection.
+# Confirm the pid's real executable is .real/AppProjection so a lingering wrapper shell can never
+# satisfy this check by name alone; if readlink is unavailable, accept the pidof match as-is.
+AP_PID=""
+for p in $(pidof AppProjection 2>/dev/null); do
+    ap_exe=$(readlink "/proc/$p/exe" 2>/dev/null || true)
+    case "$ap_exe" in
+        *.real/AppProjection) AP_PID="$p"; break ;;
+        '') AP_PID="$p"; break ;;
+    esac
+done
+if [ -n "$UISH_PID" ] && [ -n "$WM_PID" ] && [ -n "$AP_PID" ]; then
     echo "0" > "$OV/.boot_fail_count" 2>/dev/null || true
+    echo "ok" > "$OV/.boot_phase" 2>/dev/null || true
     sync
-    echo "OK $(date) UISH=$UISH_PID WM=$WM_PID" > /tmp/dh_gcs_v1_boot_ok 2>/dev/null || true
-    klog "Boot health OK (UISH=$UISH_PID WM=$WM_PID); watchdog counter reset to 0."
+    echo "OK $(date) UISH=$UISH_PID WM=$WM_PID AP=$AP_PID" > /tmp/dh_gcs_v1_boot_ok 2>/dev/null || true
+    klog "Boot health OK (UISH=$UISH_PID WM=$WM_PID AP=$AP_PID); watchdog counter reset to 0 (phase=ok)."
 else
-    klog "WARNING: UISH=[$UISH_PID] WM=[$WM_PID] not alive at +35s; watchdog counter kept."
+    echo "fail" > "$OV/.boot_phase" 2>/dev/null || true
+    sync
+    klog "WARNING: UISH=[$UISH_PID] WM=[$WM_PID] AP=[$AP_PID] not alive at +35s; watchdog counter kept (phase=fail)."
 fi
 
 # 5. Optional Diagnostic Snapshot + Live Driving Backup ONLY when user explicitly places GCS_DIAG marker on SD card

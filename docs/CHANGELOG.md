@@ -1,5 +1,29 @@
 # 변경 이력 (Changelog)
 
+## 미출시 — `needs-car-test` (실차/CI 검증 필수 — `main` 전체 포함)
+
+> `main`의 모든 수정(B3, B4, B7, B8, B9, 개인정보 마스킹, 타 패치 경고/가이드)을 포함한다. 아래 항목은 부팅 훅·워치독·32비트 `LD_PRELOAD` 가드 동작을 바꾸므로 i386 CI와 실차 검증 후에만 릴리스에 반영한다.
+
+- **B1 `installer/boot_hook_v1.sh`**: `RESET_GCS_WATCHDOG` 마커를 처리한 뒤 `.done`으로 개명(이미 `.done`이 있으면 타임스탬프 보존)해 잔존 마커가 3-Strike 워치독을 영구 무력화하지 않도록 수정. `/navi`가 ro면 일시 `remount,rw` 후 반드시 `remount,ro` 복원
+- **B2 `installer/post_boot_v1.sh`**: +35초 워치독 헬스체크에 `AppProjection` 생존 확인 추가(`/proc/<pid>/exe`가 `.real/AppProjection`인지 확인하고, `readlink` 값을 못 읽으면 `pidof` 매치를 폴백으로 인정해 래퍼 셸 오탐 방지)
+- **B5 `installer/boot_hook_v1.sh` + `installer/post_boot_v1.sh`**: 35초 미만 반복 시동 오탐 완화 — 영구 상태 파일 `.boot_phase`(`boot` → post_boot 시작 시 `alive` → +35초 통과 시 `ok`, 실패 시 `fail`)를 도입해 `alive`에서 끝난 부팅(빠른 시동 OFF/ON)은 스트라이크로 세지 않고, +35초까지 갔다가 실패한 `fail` 또는 post_boot가 시작되지 않은 `boot`만 카운트. 카운터 증가/리셋/유예 `klog` 로그를 명확히 함
+- **B6 `installer/boot_hook_v1.sh`**: `.boot_fail_count` 쓰기 실패(예: `/usr_data` 가득 참) 시 `klog` 경고 + `/tmp/dh_gcs_v1_counter_write_failed` 기록(무음 실패 방지)
+- **B11 `src/hud_bridge/navi_tbt_guard.c`**: `/tmp/navi_tbt_guard.log` 512 KiB 상한 — 초과 시 raw `lseek`/`ftruncate` syscall로 truncate 후 재사용(libc·새 외부 심볼 없음)
+- **B13 `src/hud_bridge/navi_tbt_guard.c`**: `*(u32*)0x08070240` 시그니처를 읽기 전에 raw syscall `open`/`read`/`close`로 `/proc/self/maps`를 파싱(고정 스택 버퍼, malloc 없음)해 해당 주소가 `r` 권한으로 매핑된 경우에만 읽도록 가드
+- **MD5 재계산**: 수정된 `boot_hook_v1.sh`·`post_boot_v1.sh` 바이트 기준으로 `install_gcs_v1.sh`의 `MD5_BOOT_HOOK_SH`·`MD5_POST_BOOT_SH` 갱신
+
+### 실차/CI 검증 체크리스트 (`needs-car-test`)
+- [ ] GitHub Actions `build-bridges`: i386 컴파일, `NEEDED`=`libdl.so.2` 1개, 허용 `UND`=`dlsym@GLIBC_2.0`·`dlopen@GLIBC_2.1`만 통과
+- [ ] CI 단위 테스트(mock env) + 실제 32비트 `libdbus-1.so.3` 테스트 통과
+- [ ] `sh -n`/`dash -n` 4개 설치 스크립트, Python `py_compile` 통과
+- [ ] `RESET_GCS_WATCHDOG` SD 마커로 부팅 → `.boot_fail_count`=0, 마커가 `.done`으로 개명(이미 있으면 타임스탬프), `/proc/mounts`에서 `/navi`가 `ro` 복원 확인
+- [ ] +35초 헬스체크에서 `UISH`·`WM`·`AP(.real/AppProjection)` 모두 생존 시 카운터 0 리셋·`/tmp/dh_gcs_v1_boot_ok`에 `AP=` 포함 확인
+- [ ] 35초 미만 시동 OFF/ON 3회 반복 후 다음 부팅에서 오버레이가 정상 부팅되고 `.boot_fail_count`가 증가하지 않는지 확인(오탐 완화)
+- [ ] +35초 헬스체크 실패(`fail`) 3회 누적 → 4번째 부팅에서 순정 DH로 폴백 확인(기존 워치독 유지)
+- [ ] `/usr_data` 쓰기 실패 상황에서 `klog` 경고와 `/tmp/dh_gcs_v1_counter_write_failed` 생성 확인
+- [ ] 장시간 AA 주행 후 `/tmp/navi_tbt_guard.log`가 512 KiB 이하로 유지되는지 확인
+- [ ] `0x08070240`이 매핑되지 않은 환경/다른 바이너리에서 가드 로드 시 크래시 없이 `v24_verified=0`인지 확인
+
 ## 미출시 — `main` (실차 검증 불필요 분: 안전성·UX·개인정보 마스킹·타 패치 경고)
 
 > **브랜치 분리 원칙**

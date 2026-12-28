@@ -20,6 +20,19 @@ has_navi_marker() {
     [ -e "/navi/$ml" ] || [ -e "/navi/${ml}.txt" ]
 }
 
+# Persist the watchdog counter without failing silently (e.g. /usr_data full or read-only).
+# On write failure: klog warning + /tmp/dh_gcs_v1_counter_write_failed marker (B6).
+write_fail_count() {
+    _fc="$1"
+    if echo "$_fc" > "$OV/.boot_fail_count" 2>/dev/null; then
+        rm -f /tmp/dh_gcs_v1_counter_write_failed 2>/dev/null || true
+        return 0
+    fi
+    klog "WARNING: failed to write $OV/.boot_fail_count (value=$_fc); /usr_data may be full or read-only!"
+    echo "failed value=$_fc at=$(date 2>/dev/null)" > /tmp/dh_gcs_v1_counter_write_failed 2>/dev/null || true
+    return 1
+}
+
 # 0. Atomic pending upgrade swap (if v1.x re-installed while /app was already mounted)
 if [ -d "${OV}_new" ] && [ -f "${OV}_new/.ready_v1" ]; then
     klog "Applying pending atomic overlay swap..."
@@ -76,16 +89,56 @@ fi
 # 2. SAFETY LAYER 2: Temporary Disable Switch (boots 100% pure stock DH — ideal for sibling dev!)
 if has_navi_marker "DISABLE_GCS" "disable_gcs"; then
     klog "DISABLE_GCS detected! Skipping overlay and booting pure stock DH."
-    echo "0" > "$OV/.boot_fail_count" 2>/dev/null || true
+    write_fail_count 0 || true
+    echo "ok" > "$OV/.boot_phase" 2>/dev/null || true
     exit 0
 fi
 
 if has_navi_marker "RESET_GCS_WATCHDOG" "reset_gcs_watchdog"; then
-    echo "0" > "$OV/.boot_fail_count" 2>/dev/null || true
+    write_fail_count 0 || true
+    echo "ok" > "$OV/.boot_phase" 2>/dev/null || true
     sync
+    klog "RESET_GCS_WATCHDOG detected; watchdog counter reset to 0."
+
+    # One-shot: retire the marker once it has been honoured so a file left on the SD card
+    # cannot keep the 3-strike watchdog disabled on every later boot.
+    # /navi (vfat SD) is normally mounted read-only: remount rw only for the rename, always restore ro.
+    if mount -n -o remount,rw /navi 2>/dev/null || mount -o remount,rw /navi 2>/dev/null; then
+        RST_TS=$(date +%Y%m%d_%H%M%S 2>/dev/null)
+        [ -n "$RST_TS" ] || RST_TS="$$"
+        for rf in /navi/RESET_GCS_WATCHDOG /navi/RESET_GCS_WATCHDOG.txt /navi/RESET_GCS_WATCHDOG.TXT /navi/reset_gcs_watchdog /navi/reset_gcs_watchdog.txt; do
+            [ -e "$rf" ] || continue
+            RF_DST="${rf}.done"
+            if [ -e "$RF_DST" ]; then
+                RF_DST="${RF_DST}.${RST_TS}"
+            fi
+            if [ -e "$RF_DST" ]; then
+                RF_DST="${RF_DST}.$$"
+            fi
+            if ! mv "$rf" "$RF_DST" 2>/dev/null; then
+                rm -f "$rf" 2>/dev/null || true
+            fi
+        done
+        sync
+        mount -n -o remount,ro /navi 2>/dev/null || mount -o remount,ro /navi 2>/dev/null || true
+        klog "RESET_GCS_WATCHDOG retired (.done) and /navi remounted read-only."
+    else
+        klog "WARNING: /navi remount rw failed; RESET_GCS_WATCHDOG left in place (will reset again next boot)."
+    fi
 fi
 
 # 3. SAFETY LAYER 3: 3-Strike Automatic Boot-Loop Watchdog
+# .boot_phase records how far the previous boot got:
+#   boot  = boot_hook ran but post_boot.sh never started
+#   alive = post_boot.sh started (recorded by post_boot.sh) but the +35s health check never ran
+#           (quick ignition off/on before +35s) -> NOT counted as a boot failure (B5)
+#   ok    = +35s health check passed (counter reset to 0)
+#   fail  = +35s health check ran and failed -> counted as a boot failure (strike)
+PREV_PHASE=""
+if [ -f "$OV/.boot_phase" ]; then
+    PREV_PHASE=$(cat "$OV/.boot_phase" 2>/dev/null)
+fi
+
 FAIL_CNT=0
 if [ -f "$OV/.boot_fail_count" ]; then
     FAIL_CNT=$(cat "$OV/.boot_fail_count" 2>/dev/null)
@@ -99,8 +152,22 @@ if [ "$FAIL_CNT" -ge 3 ]; then
     exit 0
 fi
 
-FAIL_CNT=$((FAIL_CNT + 1))
-echo "$FAIL_CNT" > "$OV/.boot_fail_count" 2>/dev/null || true
+case "$PREV_PHASE" in
+    ok)
+        FAIL_CNT=0
+        klog "Watchdog: previous boot healthy (phase=ok); counter reset to 0/3 (no strike)."
+        ;;
+    alive)
+        klog "Watchdog: previous boot ended before +35s health check (phase=alive, quick power-off); strike NOT counted, counter stays $FAIL_CNT/3."
+        ;;
+    *)
+        FAIL_CNT=$((FAIL_CNT + 1))
+        klog "Watchdog: previous boot has no healthy +35s result (phase=${PREV_PHASE:-none}); counter incremented to $FAIL_CNT/3."
+        ;;
+esac
+
+write_fail_count "$FAIL_CNT" || true
+echo "boot" > "$OV/.boot_phase" 2>/dev/null || true
 sync
 
 # 4. Pre-mount integrity check
@@ -207,5 +274,5 @@ if [ -x "$OV/post_boot.sh" ]; then
     fi
 fi
 
-klog "Overlay v1.1 mounted cleanly (attempt $FAIL_CNT); handing off to uxlaunch."
+klog "Overlay v1.1 mounted cleanly (attempt $FAIL_CNT, phase=boot); handing off to uxlaunch."
 exit 0
