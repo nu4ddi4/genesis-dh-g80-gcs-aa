@@ -1,5 +1,5 @@
 #!/bin/sh
-# Genesis DH -> G80 2018 GCS (DH18MY) Release v1.1 Reusable Persistent Installer
+# Genesis DH -> G80 2018 GCS (DH18MY) Release v1.2.2 Reusable Persistent Installer
 # - Reusable on BOTH bench unit & real car (does NOT rename/delete INSTALL_GCS_V1!)
 # - Installs into isolated /usr_data/dh_gcs_v1 (does NOT touch sibling /usr_data/dh_proj_overlay!)
 # - Unifies ALL boot/standby/camera logo PNGs + FreezeFB=0 xorg.conf overlay for G80 2018 GCS boot logo
@@ -44,7 +44,7 @@ log() {
 
 : > "$REPORT" 2>/dev/null || true
 log "=========================================="
-log "DH -> G80 2018 GCS Release v1.1 INSTALLER"
+log "DH -> G80 2018 GCS Release v1.2.2 INSTALLER"
 log "Time: $(date)"
 log "PID: $$ OUTBASE: $OUTBASE"
 log "=========================================="
@@ -68,7 +68,7 @@ if [ -n "$AVAIL_KB" ] && [ "$EFF_AVAIL_KB" -lt 1200000 ] 2>/dev/null; then
 fi
 
 # Step 1: Strict MD5 Integrity Check of ALL 22 payload files BEFORE modifying anything
-log "Step 1: Verifying MD5 integrity of all 22 v1.1 payload files on $OUTBASE..."
+log "Step 1: Verifying MD5 integrity of all 22 v1.2.2 payload files on $OUTBASE..."
 verify_md5() {
     f="$1"
     want="$2"
@@ -480,16 +480,16 @@ fi
 # NOTE: INSTALL_GCS_V1 marker is intentionally KEPT intact so this SD card can install on multiple units (bench + real car)!
 log "  Reusable installer mode: INSTALL_GCS_V1 kept intact for multi-unit installs."
 
-# Auto-clear any DISABLE_GCS marker so post-install reboot boots directly into permanent v1.1!
+# Auto-clear any DISABLE_GCS marker so post-install reboot boots directly into permanent v1.2.2!
 for df in "$OUTBASE/DISABLE_GCS" "$OUTBASE/DISABLE_GCS.txt" "$OUTBASE/DISABLE_GCS.TXT" "$OUTBASE/disable_gcs" "$OUTBASE/disable_gcs.txt"; do
     if [ -e "$df" ]; then
         mv "$df" "${df}.done" 2>/dev/null || rm -f "$df" 2>/dev/null || true
-        log "  Cleared $df so next reboot boots directly into permanent v1.1!"
+        log "  Cleared $df so next reboot boots directly into permanent v1.2.2!"
     fi
 done
 
 log "=========================================="
-log "SUCCESS! DH -> G80 2018 GCS Release v1.1 INSTALLED!"
+log "SUCCESS! DH -> G80 2018 GCS Release v1.2.2 INSTALLED!"
 log "Gracefully stopping AppNavi and rebooting into G80 2018 GCS..."
 log "=========================================="
 sync

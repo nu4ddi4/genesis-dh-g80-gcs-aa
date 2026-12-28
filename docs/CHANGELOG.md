@@ -36,6 +36,8 @@
 - **B7 `installer/install_gcs_v1.sh`**: 락 획득 직후 `trap ... 0`으로 모든 종료 경로에서 `/tmp/dh_gcs_v1_install.lock` 정리(다른 인스턴스의 락은 건드리지 않음)
 - **B8 `installer/install_gcs_v1.sh`**: 라이브 업그레이드 시 SD에 `AA_DPI.txt`가 없으면 기존 `$OV/aa_dpi.conf`를 새 스테이징으로 보존
 - **B9 `installer/AppUpgrade`**: 설치 실패(exit code ≠ 0) 시 600초 대신 20초만 대기 후 AppUpgrade 해제
+- **B14 `installer/install_gcs_v1.sh`**: 설치 로그·헤더의 버전 문구 `Release v1.1` → `Release v1.2.2` 정리
+- **자동 회귀 테스트 (`tests/`)**: `test_collect_logs_mask.py`(개인정보 마스킹·zip 수집) 및 `test_builder_render.py`(빌더 설치 스크립트 렌더·22개 MD5 일치 검증) 추가 — `python3 tests/*.py`로 실행
 - **개인정보 마스킹 강화 (`tools/collect_logs.py`)**: `--no-sanitize`가 아닐 때 기존 한국 휴대폰 번호에 더해 `RX_0x8006`/`RX_0x8007`의 도로명·목적지·ETA, `RAW_0x8006`/`RAW_0x8007` 원본 hex 페이로드, `RX_MEDIA_META`의 `pl=[...]`/`disp=[...]`(곡명·아티스트), Bluetooth 기기명(`BT_NAME=` 등)·MAC 주소(`XX:XX:XX:XX:XX:XX`)를 마스킹 — 화이트리스트 수집·1 MB 상한·경로 고정 동작은 그대로 유지
 - **타 패치 흔적 경고 (`installer/install_gcs_v1.sh`)**: `/etc/rc.d/rc.sysinit`에 `dh_gcs_v1`가 아닌 비순정 훅 흔적이 보이면 설치를 막지 않되(오탐 방지) 로그에 명확한 경고
 - **순정내비 비활성화 예방 가이드 (`README.md`, `docs/SAFETY_AND_RECOVERY.md`, `tools/gui_builder.py`)**: 패치 전 DH 순정 맵 최신화 권장 · 타 패치 사용 중이면 순정 원복 후 설치 · 설치 후 순정내비 비활성 시 공식 업데이터 DH 맵을 SD에 꽂기만(업데이트 버튼 X)
