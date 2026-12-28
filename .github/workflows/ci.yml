@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - needs-car-test
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-unit:
+    name: Lint & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install cryptography==51.0.1
+
+      - name: Shell script syntax checks (sh -n / dash -n)
+        run: |
+          for f in \
+            installer/install_gcs_v1.sh \
+            installer/boot_hook_v1.sh \
+            installer/post_boot_v1.sh \
+            installer/AppUpgrade; do
+            echo "Checking $f"
+            sh -n "$f"
+            dash -n "$f"
+          done
+
+      - name: Python compile check
+        run: python3 -m py_compile tools/*.py
+
+      - name: Run tests
+        run: |
+          shopt -s nullglob
+          tests=(tests/*.py)
+          if [ ${#tests[@]} -eq 0 ]; then
+            echo "No tests found under tests/"
+            exit 0
+          fi
+          for t in "${tests[@]}"; do
+            echo "::group::python3 $t"
+            python3 "$t"
+            echo "::endgroup::"
+          done
+
+  i386-build-and-abi:
+    name: i386 Build, ABI Gate & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Enable i386 architecture and install toolchain
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-multilib libc6-i386 libdbus-1-3:i386 dash file binutils
+
+      - name: Build, ABI gate & run i386 HUD bridge tests
+        run: |
+          OUT_DIR="$PWD/dist/bridges" bash src/hud_bridge/build_and_test.sh
