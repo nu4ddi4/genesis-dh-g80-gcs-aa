@@ -10,7 +10,7 @@ This script extracts the decryption tool and keystore directly from the user's
 own firmware download, decrypts rootfs.img into a temporary ext4 image, extracts
 only the required files, applies declarative binary/ALSA patches, compiles and
 tests the open-source HUD/cluster bridges, packs deterministic tarballs, renders
-installer scripts, and verifies all 20 payload MD5 checksums.
+installer scripts, and verifies all 22 payload MD5 checksums.
 """
 
 import argparse
@@ -512,7 +512,12 @@ def render_install_scripts(
         dst.write_bytes(raw)
         dst.chmod(0o755)
 
-    # Render install_gcs_v1.sh updating ONLY the 5 build-specific MD5 variables
+    # boot_hook_v1.sh / post_boot_v1.sh are rendered above, so hash the exact bytes
+    # written to the SD card package and inject those MD5s into install_gcs_v1.sh.
+    boot_hook_md5 = md5_file(out_dir / "boot_hook_v1.sh")
+    post_boot_md5 = md5_file(out_dir / "post_boot_v1.sh")
+
+    # Render install_gcs_v1.sh updating ONLY the 7 build-specific MD5 variables
     inst_txt = (inst_dir / "install_gcs_v1.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
     replacements = {
         "MD5_G80_OVERLAY_TAR": md5_map["g80_overlay.tar"],
@@ -520,6 +525,8 @@ def render_install_scripts(
         "MD5_G80_MANUAL_TAR": md5_map["g80_manual_v16.tar"],
         "MD5_AA_HUD_BRIDGE_SO": md5_map["libaa_hud_bridge.so"],
         "MD5_NAVI_TBT_GUARD_SO": md5_map["libnavi_tbt_guard.so"],
+        "MD5_BOOT_HOOK_SH": boot_hook_md5,
+        "MD5_POST_BOOT_SH": post_boot_md5,
     }
     for var, val in replacements.items():
         pat = re.compile(rf'^{var}="[0-9a-f]{{32}}"$', re.MULTILINE)
@@ -573,8 +580,8 @@ def render_install_scripts(
         print(f"  OK {name:22s} (CR=0, BOM=False, sh -n & dash -n PASS)")
 
 
-def self_verify_20_payloads(out_dir: Path) -> None:
-    print("\n[Verify] Parsing rendered install_gcs_v1.sh and checking all 20 payload MD5s...")
+def self_verify_payloads(out_dir: Path) -> None:
+    print("\n[Verify] Parsing rendered install_gcs_v1.sh and checking all 22 payload MD5s...")
     text = (out_dir / "install_gcs_v1.sh").read_text(encoding="utf-8")
     vars_map: dict[str, str] = {}
     for m in re.finditer(r'^([A-Z0-9_]+)="([0-9a-f]{32})"$', text, re.MULTILINE):
@@ -588,14 +595,14 @@ def self_verify_20_payloads(out_dir: Path) -> None:
             want = vars_map[want[1:]]
         checks.append((fname, want))
 
-    if len(checks) != 20:
-        raise RuntimeError(f"Expected 20 verify_md5 checks in Step 1 of install_gcs_v1.sh, found {len(checks)}")
+    if len(checks) != 22:
+        raise RuntimeError(f"Expected 22 verify_md5 checks in Step 1 of install_gcs_v1.sh, found {len(checks)}")
 
     bad = 0
     for idx, (fname, want) in enumerate(checks, 1):
         p = out_dir / fname
         if not p.is_file():
-            print(f"  [{idx:2d}/20] MISSING {fname}")
+            print(f"  [{idx:2d}/22] MISSING {fname}")
             bad += 1
             continue
         got = md5_file(p)
@@ -603,11 +610,11 @@ def self_verify_20_payloads(out_dir: Path) -> None:
         if not ok:
             bad += 1
         status = "PASS" if ok else "FAIL"
-        print(f"  [{idx:2d}/20] {status} {fname:32s} {got}")
+        print(f"  [{idx:2d}/22] {status} {fname:32s} {got}")
 
     if bad != 0:
-        raise RuntimeError(f"Self-verification failed: {bad}/20 mismatches")
-    print(f"\nALL 20/20 PAYLOADS VERIFIED! Ready to copy {out_dir} to SD card root.")
+        raise RuntimeError(f"Self-verification failed: {bad}/22 mismatches")
+    print(f"\nALL 22/22 PAYLOADS VERIFIED! Ready to copy {out_dir} to SD card root.")
 
 
 def main() -> int:
@@ -701,7 +708,7 @@ def main() -> int:
         }
 
         render_install_scripts(repo_root, out_dir, md5_map, aa_dpi=aa_dpi)
-        self_verify_20_payloads(out_dir)
+        self_verify_payloads(out_dir)
         return 0
     finally:
         if not args.keep_work and work_dir.exists():

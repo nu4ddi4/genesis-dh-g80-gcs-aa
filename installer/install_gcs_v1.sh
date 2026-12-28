@@ -17,11 +17,16 @@ MD5_G80_PATCH_V3_TAR="baa83f3df74adcf612cfe86bf2481e5a"
 MD5_G80_MANUAL_TAR="f35ebfcf0c4de6a1627734961a5948a7"
 MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
+MD5_BOOT_HOOK_SH="f7c852b80206ad3bf13b7e2586e0483d"
+MD5_POST_BOOT_SH="ac9c6676aa3eb2625fa73943de4d0fa0"
 
-if ! mkdir /tmp/dh_gcs_v1_install.lock 2>/dev/null; then
+LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     echo "Another install_gcs_v1 instance is already running; exiting."
     exit 0
 fi
+# Lock acquired: release it on EVERY exit path from here on (never touch a lock owned by another instance)
+trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' 0
 
 OUTBASE="$1"
 [ -z "$OUTBASE" ] && OUTBASE="/navi"
@@ -62,8 +67,8 @@ if [ -n "$AVAIL_KB" ] && [ "$EFF_AVAIL_KB" -lt 1200000 ] 2>/dev/null; then
     exit 1
 fi
 
-# Step 1: Strict MD5 Integrity Check of ALL 20 payload files BEFORE modifying anything
-log "Step 1: Verifying MD5 integrity of all 20 v1.1 payload files on $OUTBASE..."
+# Step 1: Strict MD5 Integrity Check of ALL 22 payload files BEFORE modifying anything
+log "Step 1: Verifying MD5 integrity of all 22 v1.1 payload files on $OUTBASE..."
 verify_md5() {
     f="$1"
     want="$2"
@@ -100,13 +105,15 @@ verify_md5 "$OUTBASE/librpmclient_v17.so" "b6dc874e65ff01ffb5cd8efa24885625" || 
 verify_md5 "$OUTBASE/asound_v26.conf" "1e3ca2e73d31e4b52d2ad242e5e5ec03" || FAIL=1
 verify_md5 "$OUTBASE/libaa_hud_bridge.so" "$MD5_AA_HUD_BRIDGE_SO" || FAIL=1
 verify_md5 "$OUTBASE/libnavi_tbt_guard.so" "$MD5_NAVI_TBT_GUARD_SO" || FAIL=1
+verify_md5 "$OUTBASE/boot_hook_v1.sh" "$MD5_BOOT_HOOK_SH" || FAIL=1
+verify_md5 "$OUTBASE/post_boot_v1.sh" "$MD5_POST_BOOT_SH" || FAIL=1
 
 if [ "$FAIL" -ne 0 ]; then
     log "FATAL: Payload verification FAILED! Aborting with ZERO system changes."
     sync
     exit 1
 fi
-log "Step 1: ALL 20 payload files passed MD5 verification!"
+log "Step 1: ALL 22 payload files passed MD5 verification!"
 
 # Step 2: Determine staging target (isolated /usr_data/dh_gcs_v1, or _new for atomic swap if v1.0 already mounted)
 OV="/usr_data/dh_gcs_v1"
@@ -217,14 +224,25 @@ cp -f "$OUTBASE/asound_v26.conf"              "$TARGET/g80_src/etc/asound.conf"
 cp -f "$OUTBASE/g80_18_upgrade.xml"           "$TARGET/g80_src/etc/.lge.upgrade.xml"
 
 # Optional persisted Android Auto DPI config (overridden dynamically by /navi/AA_DPI.txt if present)
+DPI_COPIED=0
 for dpif in "$OUTBASE/AA_DPI.txt" "$OUTBASE/aa_dpi.txt" "$OUTBASE/AA_DPI.TXT" "$OUTBASE/AA_DPI"; do
     if [ -f "$dpif" ]; then
         cp -f "$dpif" "$TARGET/aa_dpi.conf"
         chmod 644 "$TARGET/aa_dpi.conf" 2>/dev/null || true
         log "  Copied optional AA DPI config from $dpif -> $TARGET/aa_dpi.conf ($(cat "$dpif" 2>/dev/null))"
+        DPI_COPIED=1
         break
     fi
 done
+# Live upgrade: if the SD card has no AA_DPI.txt, keep the DPI setting persisted in the active overlay
+if [ "$DPI_COPIED" -eq 0 ] && [ "$ALREADY_MOUNTED" -eq 1 ] && [ "$TARGET" != "$OV" ] && [ -f "$OV/aa_dpi.conf" ]; then
+    if cp -f "$OV/aa_dpi.conf" "$TARGET/aa_dpi.conf" 2>/dev/null; then
+        chmod 644 "$TARGET/aa_dpi.conf" 2>/dev/null || true
+        log "  No AA_DPI.txt on $OUTBASE; preserved existing $OV/aa_dpi.conf -> $TARGET/aa_dpi.conf ($(cat "$TARGET/aa_dpi.conf" 2>/dev/null))"
+    else
+        log "  WARNING: Failed to preserve existing $OV/aa_dpi.conf into $TARGET"
+    fi
+fi
 
 # Step 2g: Unify ALL boot/standby/camera/general BlueLink logo PNGs inside overlay to G80 2018 GCS logo
 GCS_LOGO="$TARGET/app/share/images/AppStandBy/dh18my_logo_connected.png"
@@ -314,6 +332,14 @@ cp -f "$OUTBASE/boot_hook_v1.sh" "$TARGET/boot_hook.sh"
 cp -f "$OUTBASE/post_boot_v1.sh" "$TARGET/post_boot.sh"
 chmod 755 "$TARGET/boot_hook.sh" "$TARGET/post_boot.sh"
 
+if ! verify_md5 "$TARGET/boot_hook.sh" "$MD5_BOOT_HOOK_SH" || \
+   ! verify_md5 "$TARGET/post_boot.sh" "$MD5_POST_BOOT_SH"; then
+    log "FATAL: Staged boot_hook.sh / post_boot.sh MD5 mismatch! Aborting."
+    rm -rf "$TARGET"
+    sync
+    exit 1
+fi
+
 if ! /bin/dash -n "$TARGET/boot_hook.sh" 2>&1 || \
    ! /bin/dash -n "$TARGET/post_boot.sh" 2>&1 || \
    ! /bin/dash -n "$TARGET/app/bin/AppProjection" 2>&1 || \
@@ -334,6 +360,38 @@ log "Step 5: Installing 1-line persistent boot hook into /etc/rc.d/rc.sysinit...
 RC="/etc/rc.d/rc.sysinit"
 RC_ORIG="/etc/rc.d/rc.sysinit.dh_orig"
 HOOK_LINE='[ -x /usr_data/dh_gcs_v1/boot_hook.sh ] && /usr_data/dh_gcs_v1/boot_hook.sh'
+
+# Warn (never block) when rc.sysinit carries non-stock hook traces from OTHER DH patches.
+# Other patches can conflict with dh_gcs_v1 (known side-effect: stock navigation can end up disabled).
+# To avoid false positives this only inspects hook-like lines referencing overlay/user-data paths,
+# ignores our own dh_gcs_v1 line and stock lines present in the .dh_orig backup, and never aborts.
+warn_other_patch_traces() {
+    _rc="$1"
+    _base="$2"
+    _warn=0
+    _n=0
+    [ -f "$_rc" ] || return 0
+    while IFS= read -r _line; do
+        _n=$((_n + 1))
+        case "$_line" in
+            ''|*dh_gcs_v1*) continue ;;
+        esac
+        printf '%s\n' "$_line" | grep -qE '^[[:space:]]*#' && continue
+        printf '%s\n' "$_line" | grep -qE '(/usr_data/|/rw_data/|/navi/|/mnt/|/media/|/tmp/)[^[:space:];&|]+\.(sh|bin|so)([[:space:];&|]|$)|mount[[:space:]]+--bind|LD_PRELOAD|insmod|proj_overlay|boot_hook|overlay' || continue
+        if [ -n "$_base" ] && [ -f "$_base" ] && grep -Fqx -e "$_line" "$_base" 2>/dev/null; then
+            continue
+        fi
+        _warn=$((_warn + 1))
+        log "  WARNING: other-patch hook trace in $RC line $_n: $_line"
+    done < "$_rc"
+    if [ "$_warn" -gt 0 ]; then
+        log "  WARNING: $RC contains non-stock hook trace(s) not belonging to dh_gcs_v1 ($_warn line(s))."
+        log "  WARNING: Other DH patches can conflict with this installer. Recommended: restore stock (UNINSTALL_GCS / official stock firmware), then install on a clean unit."
+    else
+        log "  Other-patch hook trace check: no non-stock hook traces besides dh_gcs_v1 found in $RC."
+    fi
+}
+warn_other_patch_traces "$RC" "$RC_ORIG"
 
 if grep -Fq "/usr_data/dh_gcs_v1/boot_hook.sh" "$RC" 2>/dev/null; then
     log "  Hook line already present in $RC (no rootfs write needed)."
@@ -381,7 +439,21 @@ else
     cp -f /tmp/rc.sysinit.new "${RC}.tmp"
     chmod 755 "${RC}.tmp"
     if /bin/dash -n "${RC}.tmp" 2>/dev/null; then
-        mv "${RC}.tmp" "$RC"
+        if ! mv "${RC}.tmp" "$RC"; then
+            log "FATAL: mv ${RC}.tmp -> $RC FAILED! Original $RC is untouched; aborting before reboot."
+            rm -f "${RC}.tmp" /tmp/rc.sysinit.new 2>/dev/null || true
+            if sync; then
+                log "  sync OK after mv failure"
+            else
+                log "  WARNING: sync returned non-zero after mv failure!"
+            fi
+            if mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null; then
+                log "  Root filesystem remounted read-only after mv failure."
+            else
+                log "  WARNING: remount,ro on / FAILED after mv failure!"
+            fi
+            exit 1
+        fi
         log "  Atomically installed 1-line hook into $RC!"
     else
         log "FATAL: Final dash -n check failed! Leaving original $RC untouched."
@@ -392,9 +464,16 @@ else
     fi
     rm -f /tmp/rc.sysinit.new
 
-    sync
-    mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true
-    log "  Root filesystem remounted read-only:"
+    if sync; then
+        log "  sync completed OK after rc.sysinit update."
+    else
+        log "  WARNING: sync returned non-zero after rc.sysinit update!"
+    fi
+    if mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null; then
+        log "  Root filesystem remounted read-only:"
+    else
+        log "  WARNING: remount,ro on / FAILED! Root may still be read-write."
+    fi
     grep " / " /proc/mounts >> "$REPORT" 2>&1 || true
 fi
 

@@ -1,5 +1,21 @@
 # 변경 이력 (Changelog)
 
+## 미출시 — `main` (실차 검증 불필요 분: 안전성·UX·개인정보 마스킹·타 패치 경고)
+
+> **브랜치 분리 원칙**
+> - `main`에는 실차/CI 검증 없이 정적으로 확정 가능한 수정만 반영한다.
+> - 부팅 훅·워치독 타이밍·32비트 `LD_PRELOAD` 가드처럼 실차 또는 i386 CI 검증이 필요한 항목은 `main`에서 파생된 **`needs-car-test`** 브랜치에만 포함한다. (`needs-car-test`는 `main` 전체를 포함)
+> - `needs-car-test`로 분리한 항목: **B1**(`RESET_GCS_WATCHDOG` 1회성 처리), **B2**(워치독 헬스체크에 `AppProjection` 추가), **B5**(35초 미만 반복 시동 워치독 오탐 완화), **B6**(`.boot_fail_count` 쓰기 실패 경고), **B11**(`navi_tbt_guard.log` 512 KiB 상한), **B13**(`0x08070240` 읽기 전 `/proc/self/maps` 검사)
+
+- **B3 설치 스크립트 MD5 검증 확대 (`installer/install_gcs_v1.sh` + `tools/build_sd_*.py` + `tools/gui_builder.py` + 문서)**: `boot_hook_v1.sh`·`post_boot_v1.sh`도 Step 1·Step 4 MD5 검증 대상에 포함(20 → 22개), 빌더가 렌더된 두 스크립트의 MD5를 주입(빌드 종속 변수 5 → 7개)
+- **B4 `installer/install_gcs_v1.sh`**: `rc.sysinit` `mv` 반환값 확인 — 실패 시 에러 로그, `sync`·`remount,ro` 복원 후 `exit 1`; 정상 경로의 `sync`·`remount,ro` 결과도 로그에 기록
+- **B7 `installer/install_gcs_v1.sh`**: 락 획득 직후 `trap ... 0`으로 모든 종료 경로에서 `/tmp/dh_gcs_v1_install.lock` 정리(다른 인스턴스의 락은 건드리지 않음)
+- **B8 `installer/install_gcs_v1.sh`**: 라이브 업그레이드 시 SD에 `AA_DPI.txt`가 없으면 기존 `$OV/aa_dpi.conf`를 새 스테이징으로 보존
+- **B9 `installer/AppUpgrade`**: 설치 실패(exit code ≠ 0) 시 600초 대신 20초만 대기 후 AppUpgrade 해제
+- **개인정보 마스킹 강화 (`tools/collect_logs.py`)**: `--no-sanitize`가 아닐 때 기존 한국 휴대폰 번호에 더해 `RX_0x8006`/`RX_0x8007`의 도로명·목적지·ETA, `RAW_0x8006`/`RAW_0x8007` 원본 hex 페이로드, `RX_MEDIA_META`의 `pl=[...]`/`disp=[...]`(곡명·아티스트), Bluetooth 기기명(`BT_NAME=` 등)·MAC 주소(`XX:XX:XX:XX:XX:XX`)를 마스킹 — 화이트리스트 수집·1 MB 상한·경로 고정 동작은 그대로 유지
+- **타 패치 흔적 경고 (`installer/install_gcs_v1.sh`)**: `/etc/rc.d/rc.sysinit`에 `dh_gcs_v1`가 아닌 비순정 훅 흔적이 보이면 설치를 막지 않되(오탐 방지) 로그에 명확한 경고
+- **순정내비 비활성화 예방 가이드 (`README.md`, `docs/SAFETY_AND_RECOVERY.md`, `tools/gui_builder.py`)**: 패치 전 DH 순정 맵 최신화 권장 · 타 패치 사용 중이면 순정 원복 후 설치 · 설치 후 순정내비 비활성 시 공식 업데이터 DH 맵을 SD에 꽂기만(업데이트 버튼 X)
+
 ## v1.2.2 (버그 제보 양식 + 주행 중 진단 로그 수집 + GUI 로그 묶기)
 
 - **GitHub Issue Forms (`.github/ISSUE_TEMPLATE/`) 추가**

@@ -3,9 +3,11 @@
 1-Click Bug Report Log Collector for Genesis DH -> G80 2018 GCS + Android Auto.
 
 Collects ONLY known diagnostic text logs and metadata from a user's SD card
-(zero OEM binaries, zero map files), masks Korean phone numbers, caps each log
-file at 1 MB so the resulting .zip always fits comfortably within GitHub's
-10 MB attachment limit, and writes `bug_report_YYYYMMDD_HHMMSS.zip`.
+(zero OEM binaries, zero map files), masks personal data (Korean phone numbers,
+navigation road/destination payloads, media song/artist metadata, Bluetooth
+device names and MAC addresses), caps each log file at 1 MB so the resulting
+.zip always fits comfortably within GitHub's 10 MB attachment limit, and writes
+`bug_report_YYYYMMDD_HHMMSS.zip`.
 """
 
 from __future__ import annotations
@@ -44,9 +46,51 @@ PHONE_PATTERN = re.compile(
     r"(?<![0-9A-Fa-f])(?:\+82[- ]?0?1[016789]|01[016789])[- ]?\d{3,4}[- ]?\d{4}(?![0-9A-Fa-f])"
 )
 
+# Bluetooth MAC addresses (e.g., AA:BB:CC:DD:EE:FF or aa-bb-cc-dd-ee-ff)
+MAC_PATTERN = re.compile(
+    r"(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])"
+)
+
+# Bluetooth / device names written as key=value or key: value
+# (e.g., BT_NAME=Samsung Galaxy S23, bt_device_name="My Phone", device_name: Foo)
+BT_NAME_PATTERN = re.compile(
+    r"(?i)\b("
+    r"(?:(?:bt|bluetooth)[ _-]?(?:device[ _-]?)?(?:name|alias|devname)|device[ _-]?name)"
+    r"\s*[=:]\s*)"
+    r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^,;\r\n]+)"
+)
+
+# Navigation TBT (0x8006/0x8007) text log fields carry road names / destinations / ETA
+NAV_ROAD_PATTERN = re.compile(r"\broad=\[[^\]]*\]")
+NAV_DEST_PATTERN = re.compile(r"\bdest=\[[^\r\n]*")
+NAV_ETA_PATTERN = re.compile(r"\beta=\[[^\r\n]*")
+# Raw hex dumps of the same payloads (RAW_0x8006 / RAW_0x8007) contain UTF-16 text
+NAV_HEX_PATTERN = re.compile(r"\bHEX=[^\r\n]*")
+
+# Android Auto media metadata: pl=[playlist] disp=[song - artist]
+MEDIA_PL_PATTERN = re.compile(r"\bpl=\[.*?\]")
+MEDIA_DISP_PATTERN = re.compile(r"\bdisp=\[[^\r\n]*")
+
+
+def _sanitize_line(line: str) -> str:
+    line = PHONE_PATTERN.sub("[PHONE_REDACTED]", line)
+    line = MAC_PATTERN.sub("[MAC_REDACTED]", line)
+    line = BT_NAME_PATTERN.sub(r"\1[BT_NAME_REDACTED]", line)
+    if "RX_0x8006" in line:
+        line = NAV_ROAD_PATTERN.sub("road=[ROAD_REDACTED]", line)
+        line = NAV_DEST_PATTERN.sub("dest=[DEST_REDACTED]", line)
+    if "RX_0x8007" in line:
+        line = NAV_ETA_PATTERN.sub("eta=[ETA_REDACTED]", line)
+    if "RAW_0x8006" in line or "RAW_0x8007" in line:
+        line = NAV_HEX_PATTERN.sub("HEX=[PAYLOAD_REDACTED]", line)
+    if "RX_MEDIA_META" in line:
+        line = MEDIA_PL_PATTERN.sub("pl=[PLAYLIST_REDACTED]", line)
+        line = MEDIA_DISP_PATTERN.sub("disp=[MEDIA_REDACTED]", line)
+    return line
+
 
 def sanitize_log_text(text: str) -> str:
-    return PHONE_PATTERN.sub("[PHONE_REDACTED]", text)
+    return "".join(_sanitize_line(line) for line in text.splitlines(keepends=True))
 
 
 def create_gcs_diag_marker(sd_dir: Path) -> Path:
@@ -170,7 +214,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Collect diagnostic logs from Genesis DH SD card into a .zip")
     parser.add_argument("--sd-dir", required=True, type=Path, help="SD card root directory (e.g. E:\\)")
     parser.add_argument("--output", type=Path, default=None, help="Output .zip path")
-    parser.add_argument("--no-sanitize", action="store_true", help="Do not redact phone number patterns")
+    parser.add_argument("--no-sanitize", action="store_true", help="Do not redact phone / road-destination / media / Bluetooth patterns")
     parser.add_argument("--create-diag-marker", action="store_true", help="Create empty GCS_DIAG marker on SD card")
     args = parser.parse_args()
 

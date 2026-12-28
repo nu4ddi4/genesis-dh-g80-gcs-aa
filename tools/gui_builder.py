@@ -58,8 +58,8 @@ class BuilderApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("720x660")
-        self.minsize(640, 580)
+        self.geometry("740x720")
+        self.minsize(660, 620)
 
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
         self._running = False
@@ -96,7 +96,18 @@ class BuilderApp(tk.Tk):
             text="WSL·터미널 없이 Windows에서 바로 SD 카드 패키지를 생성합니다. (DMCA-safe · 공식 펌웨어 직접 지정)",
             foreground="#444444",
         )
-        sub.pack(anchor="w", pady=(0, 10))
+        sub.pack(anchor="w", pady=(0, 4))
+        guide = ttk.Label(
+            container,
+            text=(
+                "※ 패치 전 DH 순정 맵 최신화 권장 · 타 패치 사용 중이면 순정 원복 후 설치 · "
+                "설치 후 순정내비가 비활성되면 공식 업데이터 DH 맵을 SD에 꽂기만(업데이트 버튼 X)"
+            ),
+            foreground="#8a5a00",
+            wraplength=690,
+            justify="left",
+        )
+        guide.pack(anchor="w", pady=(0, 8))
 
         # Section 1: G80 source folder
         f1 = ttk.LabelFrame(container, text="1. 공식 G80 2018 펌웨어 폴더 (GENESIS_G80_2018_DIS_GCS)", padding=10)
@@ -161,7 +172,7 @@ class BuilderApp(tk.Tk):
         ttk.Button(f4, text="SD에 GCS_DIAG 만들기", command=self._create_diag_marker).pack(side="left")
         ttk.Button(f4, text="버그 로그 묶기 (.zip)", command=self._collect_logs).pack(side="left", padx=8)
         ttk.Button(f4, text="GitHub 버그 제보 열기", command=lambda: webbrowser.open(GITHUB_ISSUES_URL)).pack(side="left")
-        ttk.Label(f4, text="  ※ 전화번호 자동 마스킹", foreground="#666666").pack(side="left", padx=4)
+        ttk.Label(f4, text="  ※ 전화번호·도로명/목적지·미디어·MAC 주소 자동 마스킹", foreground="#666666").pack(side="left", padx=4)
 
         del pad
 
@@ -201,7 +212,7 @@ class BuilderApp(tk.Tk):
             self._append_log(f"[LOG] 버그 리포트 생성: {zpath} ({len(included)}개 파일)")
             if messagebox.askyesno(
                 "로그 묶기 완료",
-                f"진단 로그 {len(included)}개 파일을 묶었습니다 (전화번호 자동 마스킹):\n\n{zpath}\n\n"
+                f"진단 로그 {len(included)}개 파일을 묶었습니다 (전화번호·도로명/목적지·미디어·MAC 자동 마스킹):\n\n{zpath}\n\n"
                 "폴더를 열까요? (GitHub 버그 제보 페이지에 .zip을 끌어다 놓으세요.)",
             ):
                 open_folder(zpath.parent)
@@ -295,11 +306,11 @@ class BuilderApp(tk.Tk):
             elif kind == "done":
                 self._running = False
                 self.build_btn.configure(state="normal")
-                self.status_var.set("완료! (20/20 MD5 검증 통과)")
+                self.status_var.set("완료! (22/22 MD5 검증 통과)")
                 out_path = Path(str(payload))
                 if messagebox.askyesno(
                     "생성 완료",
-                    f"SD 카드 패키지 생성 및 20/20 MD5 검증이 완료되었습니다!\n\n{out_path}\n\n지금 출력 폴더를 열까요?",
+                    f"SD 카드 패키지 생성 및 22/22 MD5 검증이 완료되었습니다!\n\n{out_path}\n\n지금 출력 폴더를 열까요?",
                 ):
                     open_folder(out_path)
             elif kind == "error":

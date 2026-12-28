@@ -81,4 +81,4 @@
 PC 빌더(`tools/build_sd_package.py`)는:
 - `AppUpgrade` 내부 Qt 리소스 `:decrypt/genesis.keystore`와 `essentials` 내부 `DecryptToPIPE`를 사용자 본인의 공식 펌웨어에서 추출합니다.
 - 모든 `debugfs` 추출 결과에 대해 결정론적 POSIX GNU tar (`uid=0`, `gid=0`, `mtime=1700000000`, 정렬된 멤버)를 생성합니다.
-- `installer/install_gcs_v1.sh`의 5개 빌드 종속 MD5 변수만 갱신하고, 설치 시 차량에서 **20/20 전체 MD5 검증** 후 한 개라도 불일치하면 시스템 변경 없이 즉시 중단합니다.
+- `installer/install_gcs_v1.sh`의 7개 빌드 종속 MD5 변수만 갱신하고, 설치 시 차량에서 **22/22 전체 MD5 검증** 후 한 개라도 불일치하면 시스템 변경 없이 즉시 중단합니다.
