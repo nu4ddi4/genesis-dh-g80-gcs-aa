@@ -50,6 +50,12 @@
    - `aa_hud_bridge.log` (최대 256 KB), `navi_tbt_guard.log` (최대 128 KB), `dmesg_tail.txt`, `system_filtered.log`, `state.txt`
 3. PC에서 `GenesisDH_Builder.exe`의 **`[버그 로그 묶기 (.zip)]`** 버튼으로 `bug_report_*.zip` 생성 후 [GitHub Issues](https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/issues/new/choose)에 첨부하세요. *(전화번호·도로명/목적지·곡명/아티스트·Bluetooth 기기명/MAC 주소 자동 마스킹, 문제 해결 후 `GCS_DIAG` 파일을 삭제하면 SD 쓰기 중단)*
 
+### 4-1. 실차 셀프테스트 리포트 (`GCS_SELFTEST`)
+- SD 카드 최상위에 빈 파일 `GCS_SELFTEST`(또는 `GCS_SELFTEST.txt`/소문자 변형)를 넣고 부팅하면 +35초 헬스체크 직후 `/navi/gcs_selftest_report.txt`가 생성됩니다.
+- 리포트는 B2(프로세스/AP_MODE) · B5(`.boot_phase`/`.boot_fail_count`) · B6(`df -k /usr_data`·쓰기 실패 마커) · B11(가드 로그 512 KiB 상한) · B13(`0x08070240` 매핑)을 `[PASS]/[WARN]/[FAIL]/[INFO]`로 보여주며, B10 keepalive 상태와 B1(`RESET_GCS_WATCHDOG`) 수동 1회 확인 안내를 함께 표시합니다.
+- 마커가 없으면 SD에 아무것도 쓰지 않고, 리포트 쓰기·리마운트가 실패해도 부팅/워치독은 정상 진행합니다. 확인 후 마커를 삭제하세요.
+- 오디오 keepalive 비교 테스트: SD에 `DISABLE_KEEPALIVE`(또는 `NO_KEEPALIVE`) 파일을 두면 `aplay` 무음 keepalive만 건너뛰고(마커 없을 때는 기존과 동일), 확인 후 삭제하면 다음 부팅부터 원래대로 켜집니다.
+
 ## 5. 콜드부팅 블루링크 로고가 유지되는 이유
 실차 진단(`v1_cold_boot_diag.txt`) 결과, Xorg 초기화 완료 직후 41ms 만에 주의문 화면(`EVT_AGREE_SHOW_OSD`)이 표시됩니다. 부팅 초기(0~21초)의 블루링크 로고는 **2014 DH SPI Flash BIOS**에 구워져 있으며(`Quickboot=1` + `SeamlessModeset=1`), Zero-Brick 원칙상 BIOS 영역을 건드리지 않기 위해 의도적으로 유지합니다.
 `dh18my_logo_connected.png` 로고는 `AppStandBy`(예: AV 전원 OFF 대기화면 등)에서 사용됩니다.

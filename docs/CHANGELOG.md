@@ -10,6 +10,9 @@
 - **B6 `installer/boot_hook_v1.sh`**: `.boot_fail_count` 쓰기 실패(예: `/usr_data` 가득 참) 시 `klog` 경고 + `/tmp/dh_gcs_v1_counter_write_failed` 기록(무음 실패 방지)
 - **B11 `src/hud_bridge/navi_tbt_guard.c`**: `/tmp/navi_tbt_guard.log` 512 KiB 상한 — 초과 시 raw `lseek`/`ftruncate` syscall로 truncate 후 재사용(libc·새 외부 심볼 없음)
 - **B13 `src/hud_bridge/navi_tbt_guard.c`**: `*(u32*)0x08070240` 시그니처를 읽기 전에 raw syscall `open`/`read`/`close`로 `/proc/self/maps`를 파싱(고정 스택 버퍼, malloc 없음)해 해당 주소가 `r` 권한으로 매핑된 경우에만 읽도록 가드
+- **B10 `installer/post_boot_v1.sh`**: `aplay` 무음 keepalive opt-out 마커(`DISABLE_KEEPALIVE` / `NO_KEEPALIVE`, `.txt`·소문자 변형) 추가 — 마커가 있으면 keepalive를 건너뛰고 klog 기록, 없으면 기존 기본 동작 그대로 유지
+- **B12 `src/hud_bridge/aa_hud_bridge.c`**: `g_worker_started` 무락 읽기를 `q_lock` 안 스냅샷으로 수정, 워커·메인 간 공유 상태(도로/목적지 문자열·길이·maneuver 상태·OEM 검색 상태·suppressed guidance 상태 등)를 `q_lock`으로 보호, `q_lock`/`can_lock`은 짧은 pause spin 후 raw i386 `sched_yield`(158) syscall로 양보 — 새 외부 libc 심볼 없음(ABI 게이트 유지)
+- **`GCS_SELFTEST` 실차 셀프테스트 리포트 (`installer/post_boot_v1.sh`)**: SD 최상위 `GCS_SELFTEST`(또는 `.txt`/소문자) 마커가 있을 때만 +35초 헬스체크 직후 `/navi/gcs_selftest_report.txt`에 B2·B5·B6·B11·B13 결과, B10 keepalive 상태, B1 수동 확인 안내를 `[PASS]/[WARN]/[FAIL]/[INFO]`로 기록. 마커 없으면 SD 쓰기 0회, 쓰기/리마운트 실패에도 부팅·워치독 흐름은 계속 진행
 - **MD5 재계산**: 수정된 `boot_hook_v1.sh`·`post_boot_v1.sh` 바이트 기준으로 `install_gcs_v1.sh`의 `MD5_BOOT_HOOK_SH`·`MD5_POST_BOOT_SH` 갱신
 
 ### 실차/CI 검증 체크리스트 (`needs-car-test`)
@@ -23,13 +26,16 @@
 - [ ] `/usr_data` 쓰기 실패 상황에서 `klog` 경고와 `/tmp/dh_gcs_v1_counter_write_failed` 생성 확인
 - [ ] 장시간 AA 주행 후 `/tmp/navi_tbt_guard.log`가 512 KiB 이하로 유지되는지 확인
 - [ ] `0x08070240`이 매핑되지 않은 환경/다른 바이너리에서 가드 로드 시 크래시 없이 `v24_verified=0`인지 확인
+- [ ] SD에 `GCS_SELFTEST` 마커를 넣고 부팅 → `/navi/gcs_selftest_report.txt`의 B2·B5·B6·B11·B13·B10 결과 확인. 마커 없으면 리포트·`/navi` 리마운트 0회 확인
+- [ ] SD에 `DISABLE_KEEPALIVE`(또는 `NO_KEEPALIVE`) 마커로 `aplay` 무음 keepalive를 끄고 카페 제보(음악 끊김·안내음성 겹침) 비교 테스트
+- [ ] B12 i386 CI: `aa_hud_bridge.c` 컴파일·ABI(`NEEDED=libdl.so.2` 1개, 허용 UND만)·mock/실제 32비트 D-Bus 하네스 통과
 
 ## 미출시 — `main` (실차 검증 불필요 분: 안전성·UX·개인정보 마스킹·타 패치 경고)
 
 > **브랜치 분리 원칙**
 > - `main`에는 실차/CI 검증 없이 정적으로 확정 가능한 수정만 반영한다.
 > - 부팅 훅·워치독 타이밍·32비트 `LD_PRELOAD` 가드처럼 실차 또는 i386 CI 검증이 필요한 항목은 `main`에서 파생된 **`needs-car-test`** 브랜치에만 포함한다. (`needs-car-test`는 `main` 전체를 포함)
-> - `needs-car-test`로 분리한 항목: **B1**(`RESET_GCS_WATCHDOG` 1회성 처리), **B2**(워치독 헬스체크에 `AppProjection` 추가), **B5**(35초 미만 반복 시동 워치독 오탐 완화), **B6**(`.boot_fail_count` 쓰기 실패 경고), **B11**(`navi_tbt_guard.log` 512 KiB 상한), **B13**(`0x08070240` 읽기 전 `/proc/self/maps` 검사)
+> - `needs-car-test`로 분리한 항목: **B1**(`RESET_GCS_WATCHDOG` 1회성 처리), **B2**(워치독 헬스체크에 `AppProjection` 추가), **B5**(35초 미만 반복 시동 워치독 오탐 완화), **B6**(`.boot_fail_count` 쓰기 실패 경고), **B10**(keepalive opt-out 마커), **B11**(`navi_tbt_guard.log` 512 KiB 상한), **B12**(브릿지 공유 상태 락 보호·락 백오프), **B13**(`0x08070240` 읽기 전 `/proc/self/maps` 검사), **`GCS_SELFTEST`**
 
 - **B3 설치 스크립트 MD5 검증 확대 (`installer/install_gcs_v1.sh` + `tools/build_sd_*.py` + `tools/gui_builder.py` + 문서)**: `boot_hook_v1.sh`·`post_boot_v1.sh`도 Step 1·Step 4 MD5 검증 대상에 포함(20 → 22개), 빌더가 렌더된 두 스크립트의 MD5를 주입(빌드 종속 변수 5 → 7개)
 - **B4 `installer/install_gcs_v1.sh`**: `rc.sysinit` `mv` 반환값 확인 — 실패 시 에러 로그, `sync`·`remount,ro` 복원 후 `exit 1`; 정상 경로의 `sync`·`remount,ro` 결과도 로그에 기록

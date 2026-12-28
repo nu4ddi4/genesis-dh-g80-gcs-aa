@@ -41,6 +41,7 @@ extern void *dlopen(const char *filename, int flag);
 #define __NR_ioctl         54
 #define __NR_gettimeofday  78
 #define __NR_socketcall    102
+#define __NR_sched_yield   158
 #define __NR_nanosleep     162
 
 #define SYS_SOCKET         1
@@ -358,9 +359,19 @@ static void sleep_ms_worker(u32 ms) {
 static volatile i32 g_q_lock = 0;
 static volatile i32 g_can_lock = 0;
 
+/* B12: short pause spin, then yield via raw i386 syscall so a preempted lock holder can run.
+ * No pthread/libc dependency and no new external symbol (ABI gate stays libdl.so.2 only). */
+static inline void lock_backoff(void) {
+    i32 i;
+    for (i = 0; i < 64; i++) {
+        __asm__ volatile("pause" ::: "memory");
+    }
+    sys0(__NR_sched_yield);
+}
+
 static inline void q_lock(void) {
     while (__sync_lock_test_and_set(&g_q_lock, 1)) {
-        __asm__ volatile("pause" ::: "memory");
+        lock_backoff();
     }
 }
 
@@ -370,7 +381,7 @@ static inline void q_unlock(void) {
 
 static inline void can_lock(void) {
     while (__sync_lock_test_and_set(&g_can_lock, 1)) {
-        __asm__ volatile("pause" ::: "memory");
+        lock_backoff();
     }
 }
 
@@ -1341,8 +1352,8 @@ static u8             g_last_48f_pkt[80];
 static u32            g_last_48f_len         = 0U;
 
 /* Tracked PF_CAN socket fds opened by AppProjection (libDHAVN_QCANController) */
-static volatile u32   g_app_can_fd_bits[16];
-static volatile u32   g_bridge_fake_serial   = 0x71000000U;
+static u32   g_app_can_fd_bits[16];
+static u32   g_bridge_fake_serial   = 0x71000000U;
 
 static void emit_active_tbt(i32 send_road_if_changed);
 static void emit_active_506(u32 dest_dist_m, i32 have_time, u32 dest_time_sec);
@@ -1464,32 +1475,51 @@ static i32 queue_48f_pkt(const u8 *pkt, u32 pkt_len, i32 force) {
 }
 
 static i32 is_oem_searching_paused(void) {
-    if (read_oem_searching_flag()) {
-        if (!g_oem_searching_seen) {
-            struct timeval32 tv;
-            tv.tv_sec = 0;
-            tv.tv_usec = 0;
-            sys2(__NR_gettimeofday, (i32)&tv, 0);
-            g_oem_search_sec = tv.tv_sec;
-            g_oem_search_usec = tv.tv_usec;
-            g_oem_searching_seen = 1;
-            log_simple("OEM_SEARCH_START_DETECTED");
-        } else if (elapsed_ms_since(g_oem_search_sec, g_oem_search_usec, OEM_SEARCH_MAX_MS)) {
-            write_oem_searching_flag(0);
-            log_simple("OEM_SEARCH_TIMEOUT_20S");
-            return 0;
-        }
-        return 1;
+    if (!read_oem_searching_flag()) return 0;
+    struct timeval32 tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    sys2(__NR_gettimeofday, (i32)&tv, 0);
+    i32 log_start = 0;
+    i32 log_timeout = 0;
+    i32 paused = 1;
+    q_lock();
+    if (!g_oem_searching_seen) {
+        g_oem_search_sec = tv.tv_sec;
+        g_oem_search_usec = tv.tv_usec;
+        g_oem_searching_seen = 1;
+        log_start = 1;
+    } else if (elapsed_ms_since(g_oem_search_sec, g_oem_search_usec, OEM_SEARCH_MAX_MS)) {
+        log_timeout = 1;
+        paused = 0;
     }
-    return 0;
+    q_unlock();
+    if (log_start) log_simple("OEM_SEARCH_START_DETECTED");
+    if (log_timeout) {
+        write_oem_searching_flag(0);
+        log_simple("OEM_SEARCH_TIMEOUT_20S");
+    }
+    return paused;
 }
 
 static void restore_aa_tbt_after_oem_search(void) {
     log_simple("RESTORE_AA_TBT_AFTER_OEM_SEARCH");
     reset_can_dedup();
     emit_active_tbt(0);
+    i32 emit506 = 0;
+    u32 dm = 0U;
+    i32 ht = 0;
+    u32 dt = 0U;
+    q_lock();
     if (g_nav_active && g_have_dest_506) {
-        emit_active_506(g_last_dest_m, g_last_have_dest_sec, g_last_dest_sec);
+        emit506 = 1;
+        dm = g_last_dest_m;
+        ht = g_last_have_dest_sec;
+        dt = g_last_dest_sec;
+    }
+    q_unlock();
+    if (emit506) {
+        emit_active_506(dm, ht, dt);
     }
     q_lock();
     if (g_nav_active && !g_oem_navi_took_over && !g_pending_clear) {
@@ -1590,11 +1620,25 @@ static void *cantp_worker_thread(void *arg) {
         }
 
         i32 oem_srch = 0;
-        if (g_nav_active && !g_oem_navi_took_over && !g_pending_clear) {
+        i32 worker_nav_on = 0;
+        i32 worker_took = 0;
+        i32 worker_pending = 0;
+        q_lock();
+        worker_nav_on = g_nav_active;
+        worker_took = g_oem_navi_took_over;
+        worker_pending = g_pending_clear;
+        q_unlock();
+        if (worker_nav_on && !worker_took && !worker_pending) {
             oem_srch = is_oem_searching_paused();
-            if (!oem_srch && g_oem_searching_seen) {
-                g_oem_searching_seen = 0;
-                restore_aa_tbt_after_oem_search();
+            if (!oem_srch) {
+                i32 was_searching = 0;
+                q_lock();
+                if (g_oem_searching_seen) {
+                    g_oem_searching_seen = 0;
+                    was_searching = 1;
+                }
+                q_unlock();
+                if (was_searching) restore_aa_tbt_after_oem_search();
             }
         }
 
@@ -1820,39 +1864,69 @@ static void emit_oem_wakeup_burst(void) {
 }
 
 static i32 emit_road_if_changed(void) {
+    u8 road[MAX_ROAD_UTF8];
+    u32 len = 0U;
+    i32 changed = 0;
+    q_lock();
+    len = g_road_len;
+    if (len >= MAX_ROAD_UTF8) len = MAX_ROAD_UTF8 - 1U;
+    if (len > 0U) copy_bytes(road, g_road_utf8, len);
+    road[len] = 0;
     if (!g_last_road_sent ||
-        g_road_len != g_last_road_len ||
-        (g_road_len > 0 && !bytes_eq(g_road_utf8, g_last_road_utf8, g_road_len))) {
-        queue_f0(g_road_utf8, g_road_len);
-        if (g_road_len > 0) copy_bytes(g_last_road_utf8, g_road_utf8, g_road_len);
-        g_last_road_len = g_road_len;
+        len != g_last_road_len ||
+        (len > 0U && !bytes_eq(road, g_last_road_utf8, len))) {
+        if (len > 0U) copy_bytes(g_last_road_utf8, road, len);
+        g_last_road_utf8[len] = 0;
+        g_last_road_len = len;
         g_last_road_sent = 1;
+        changed = 1;
+    }
+    q_unlock();
+    if (changed) {
+        queue_f0(road, len);
         return 1;
     }
     return 0;
 }
 
 static void set_dest_if_changed(const u8 *utf8, u32 len) {
-    if (len == 0) return;
+    if (len == 0U) return;
+    if (len >= MAX_ROAD_UTF8) len = MAX_ROAD_UTF8 - 1U;
+    q_lock();
     if (g_last_dest_sent && len == g_last_dest_len && bytes_eq(utf8, g_last_dest_utf8, len)) {
+        q_unlock();
         return;
     }
     if (g_dest_dirty && len == g_dest_len && bytes_eq(utf8, g_dest_utf8, len)) {
+        q_unlock();
         return;
     }
     copy_bytes(g_dest_utf8, utf8, len);
     g_dest_utf8[len] = 0;
     g_dest_len = len;
     g_dest_dirty = 1;
+    q_unlock();
 }
 
 static void maybe_emit_dest(void) {
-    if (!g_dest_dirty || g_dest_len == 0) return;
-    copy_bytes(g_last_dest_utf8, g_dest_utf8, g_dest_len);
-    g_last_dest_len = g_dest_len;
-    g_last_dest_sent = 1;
-    g_dest_dirty = 0;
-    queue_f4(g_last_dest_utf8, g_last_dest_len);
+    u8 dest[MAX_ROAD_UTF8];
+    u32 len = 0U;
+    i32 have_dest = 0;
+    q_lock();
+    if (g_dest_dirty && g_dest_len > 0U) {
+        len = g_dest_len;
+        if (len >= MAX_ROAD_UTF8) len = MAX_ROAD_UTF8 - 1U;
+        copy_bytes(dest, g_dest_utf8, len);
+        dest[len] = 0;
+        copy_bytes(g_last_dest_utf8, dest, len);
+        g_last_dest_utf8[len] = 0;
+        g_last_dest_len = len;
+        g_last_dest_sent = 1;
+        g_dest_dirty = 0;
+        have_dest = 1;
+    }
+    q_unlock();
+    if (have_dest) queue_f4(dest, len);
 }
 
 static void emit_idle_clear(const char *reason) {
@@ -2019,24 +2093,46 @@ static void oem_format_distance(u32 d, u16 *val_out, u8 *is_km_out, u8 *dec_out)
 }
 
 static void emit_active_tbt(i32 send_road_if_changed) {
-    if (!g_nav_active || !g_have_turn || !g_have_dist) return;
+    i32 nav_on = 0;
+    i32 have_turn = 0;
+    i32 have_dist = 0;
+    i32 use_v2 = 0;
+    u32 v2_type = 0U;
+    u32 tnum = 0U;
+    u32 tang = 0U;
+    u32 tev = 0U;
+    u32 tside = 0U;
+    u32 dist_m = 0U;
+    q_lock();
+    nav_on = g_nav_active;
+    have_turn = g_have_turn;
+    have_dist = g_have_dist;
+    use_v2 = g_use_v2_maneuver;
+    v2_type = g_v2_maneuver_type;
+    tnum = g_turn_num;
+    tang = g_turn_angle;
+    tev = g_turn_event;
+    tside = g_turn_side;
+    dist_m = g_dist_m;
+    q_unlock();
+    if (!nav_on || !have_turn || !have_dist) return;
     if (is_oem_searching_paused()) return;
 
     u8 icon_far = 0x41;
     i32 allow_close = 0;
     u8 angle_step = 0x00;
-    if (g_use_v2_maneuver) {
-        map_v2_maneuver_to_dh(g_v2_maneuver_type, g_turn_num, g_turn_angle,
+    if (use_v2) {
+        map_v2_maneuver_to_dh(v2_type, tnum, tang,
                               &icon_far, &allow_close, &angle_step);
     } else {
-        map_aa_turn_to_dh(g_turn_event, g_turn_side, g_turn_num, g_turn_angle,
+        map_aa_turn_to_dh(tev, tside, tnum, tang,
                           &icon_far, &allow_close, &angle_step);
     }
 
     u16 dist_val = 0;
     u8 is_km = 0;
     u8 dec_digit = 0;
-    oem_format_distance(g_dist_m, &dist_val, &is_km, &dec_digit);
+    oem_format_distance(dist_m, &dist_val, &is_km, &dec_digit);
 
     u8 f115[8];
     u8 f123[8];
@@ -2045,8 +2141,8 @@ static void emit_active_tbt(i32 send_road_if_changed) {
     f123[0] = 0x00; f123[1] = 0x00; f123[2] = 0x00; f123[3] = 0x00;
     f123[4] = 0xff; f123[5] = 0xff; f123[6] = 0x0f;
 
-    if (allow_close && g_dist_m <= 300U) {
-        u32 bar100 = (g_dist_m * 100U) / 300U;
+    if (allow_close && dist_m <= 300U) {
+        u32 bar100 = (dist_m * 100U) / 300U;
         if (bar100 < 1U) bar100 = 1U;
         if (bar100 > 100U) bar100 = 100U;
         u32 bar10 = (bar100 + 9U) / 10U;
@@ -2520,12 +2616,14 @@ static void handle_0x8003(const u8 *pay, i32 len) {
         /* INACTIVE (2) or UNAVAILABLE (0) */
         i32 oem_took = 0;
         i32 need_debounce = 0;
+        i32 worker_ready = 0;
         struct timeval32 now;
         now.tv_sec = 0;
         now.tv_usec = 0;
         sys2(__NR_gettimeofday, (i32)&now, 0);
 
         q_lock();
+        worker_ready = (g_worker_started == 1) ? 1 : 0;
         if (g_oem_navi_took_over) {
             oem_took = 1;
             g_pending_clear = 0;
@@ -2546,7 +2644,7 @@ static void handle_0x8003(const u8 *pay, i32 len) {
             g_oem_navi_took_over = 0;
         } else if (g_nav_active) {
             g_oem_searching_seen = 0;
-            if (g_worker_started == 1) {
+            if (worker_ready) {
                 g_pending_clear = 1;
                 g_clear_req_sec = now.tv_sec;
                 g_clear_req_usec = now.tv_usec;
@@ -2563,7 +2661,7 @@ static void handle_0x8003(const u8 *pay, i32 len) {
             write_nav_active_flag(0);
         } else if (need_debounce) {
             log_simple("SCHEDULE_CLEAR_ON_0x8003_INACTIVE");
-        } else if (g_worker_started != 1) {
+        } else if (!worker_ready) {
             emit_idle_clear("CLEAR_ON_0x8003_INACTIVE");
         }
     }
@@ -2610,6 +2708,7 @@ static void handle_0x8004(const u8 *pay, i32 len) {
         }
     }
 
+    q_lock();
     g_use_v2_maneuver = 0;
     g_turn_side  = side;
     g_turn_event = te;
@@ -2620,6 +2719,7 @@ static void handle_0x8004(const u8 *pay, i32 len) {
     g_road_len = rlen;
     g_have_turn = 1;
     g_have_dist = 0;
+    q_unlock();
 
     {
         char buf[384];
@@ -2642,7 +2742,11 @@ static void handle_0x8004(const u8 *pay, i32 len) {
         log_line(buf, (i32)(p - buf));
     }
 
-    if (g_nav_active) {
+    i32 nav_on = 0;
+    q_lock();
+    nav_on = g_nav_active;
+    q_unlock();
+    if (nav_on) {
         emit_road_if_changed();
     }
 }
@@ -2704,9 +2808,11 @@ static void handle_0x8005(const u8 *pay, i32 len) {
         }
     }
 
+    q_lock();
     g_dist_m = dist_m;
     g_time_sec = tsec;
     g_have_dist = 1;
+    q_unlock();
 
     {
         char buf[192];
@@ -2723,7 +2829,13 @@ static void handle_0x8005(const u8 *pay, i32 len) {
         log_line(buf, (i32)(p - buf));
     }
 
-    if (g_nav_active && g_have_turn) {
+    i32 nav_on = 0;
+    i32 have_turn = 0;
+    q_lock();
+    nav_on = g_nav_active;
+    have_turn = g_have_turn;
+    q_unlock();
+    if (nav_on && have_turn) {
         emit_active_tbt(0);
     }
 }
@@ -2887,28 +2999,36 @@ static void handle_0x8006(const u8 *pay, i32 len) {
 
     const u8 *best_road = (rinfo_len > 0) ? rinfo_utf8 : instr_utf8;
     u32 best_road_len   = (rinfo_len > 0) ? rinfo_len  : instr_len;
+    i32 road_changed = 0;
+    i32 man_changed = 0;
 
-    i32 road_changed = (best_road_len != g_road_len) ||
-                       (best_road_len > 0 && !bytes_eq(best_road, g_road_utf8, best_road_len));
-    i32 man_changed  = !g_use_v2_maneuver || (mtype != g_v2_maneuver_type) ||
-                       (rb_exit != g_turn_num) || (rb_angle != g_turn_angle);
+    q_lock();
+    road_changed = (best_road_len != g_road_len) ||
+                   (best_road_len > 0 && !bytes_eq(best_road, g_road_utf8, best_road_len));
+    man_changed  = !g_use_v2_maneuver || (mtype != g_v2_maneuver_type) ||
+                   (rb_exit != g_turn_num) || (rb_angle != g_turn_angle);
 
     if (have_step) {
         g_use_v2_maneuver  = 1;
         g_v2_maneuver_type = mtype;
         g_turn_num         = rb_exit;
         g_turn_angle       = rb_angle;
-        if (best_road_len > 0) copy_bytes(g_road_utf8, best_road, best_road_len);
-        g_road_utf8[best_road_len] = 0;
-        g_road_len = best_road_len;
+        u32 copy_len = best_road_len;
+        if (copy_len >= MAX_ROAD_UTF8) copy_len = MAX_ROAD_UTF8 - 1U;
+        if (copy_len > 0) copy_bytes(g_road_utf8, best_road, copy_len);
+        g_road_utf8[copy_len] = 0;
+        g_road_len = copy_len;
         g_have_turn = 1;
         if (man_changed || road_changed) {
             g_have_dist = 0;
         }
     }
-
     if (dest_len > 0) {
         g_have_real_dest = 1;
+    }
+    q_unlock();
+
+    if (dest_len > 0) {
         set_dest_if_changed(dest_utf8, dest_len);
     }
 
@@ -2937,13 +3057,28 @@ static void handle_0x8006(const u8 *pay, i32 len) {
         log_line(buf, (i32)(p - buf));
     }
 
-    if (g_nav_active) {
+    i32 nav_on = 0;
+    q_lock();
+    nav_on = g_nav_active;
+    q_unlock();
+    if (nav_on) {
         if (have_step) {
             i32 f0_sent = emit_road_if_changed();
             /* Re-queue F4 260ms after ANY non-empty F0 road update so cluster never drops destination */
-            if (f0_sent && best_road_len > 0U &&
-                g_last_dest_sent && g_last_dest_len > 0U && !g_dest_dirty) {
-                queue_f4(g_last_dest_utf8, g_last_dest_len);
+            if (f0_sent && best_road_len > 0U) {
+                u8 last_dest[MAX_ROAD_UTF8];
+                u32 last_len = 0U;
+                i32 have_last_dest = 0;
+                q_lock();
+                if (g_last_dest_sent && g_last_dest_len > 0U && !g_dest_dirty) {
+                    last_len = g_last_dest_len;
+                    if (last_len >= MAX_ROAD_UTF8) last_len = MAX_ROAD_UTF8 - 1U;
+                    copy_bytes(last_dest, g_last_dest_utf8, last_len);
+                    last_dest[last_len] = 0;
+                    have_last_dest = 1;
+                }
+                q_unlock();
+                if (have_last_dest) queue_f4(last_dest, last_len);
             }
         }
         /* Async queue: worker sends F0 first, then F4 260ms later with 0ms hook blocking */
@@ -3081,51 +3216,70 @@ static void handle_0x8007(const u8 *pay, i32 len) {
     }
 
     if (have_step_m) {
+        i32 nav_on = 0;
+        i32 have_turn = 0;
+        q_lock();
         g_dist_m = step_m;
         g_time_sec = step_sec;
         g_have_dist = 1;
-        if (g_nav_active && g_have_turn) {
+        nav_on = g_nav_active;
+        have_turn = g_have_turn;
+        q_unlock();
+        if (nav_on && have_turn) {
             emit_active_tbt(0);
         }
     }
 
     /* Ignore bogus initial 0m route-calculating frames for 0x506 & ETA fallback */
-    if (g_nav_active && have_dest_m && (dest_m > 0U || have_dest_sec)) {
-        g_have_dest_506      = 1;
-        g_last_dest_m        = dest_m;
-        g_last_have_dest_sec = have_dest_sec;
-        g_last_dest_sec      = dest_sec;
-        emit_active_506(dest_m, have_dest_sec, dest_sec);
+    i32 nav_on = 0;
+    i32 have_real_dest = 0;
+    if (have_dest_m && (dest_m > 0U || have_dest_sec)) {
+        q_lock();
+        nav_on = g_nav_active;
+        if (nav_on) {
+            g_have_dest_506      = 1;
+            g_last_dest_m        = dest_m;
+            g_last_have_dest_sec = have_dest_sec;
+            g_last_dest_sec      = dest_sec;
+            have_real_dest = g_have_real_dest;
+        }
+        q_unlock();
+        if (nav_on) {
+            emit_active_506(dest_m, have_dest_sec, dest_sec);
 
-        if (!g_have_real_dest) {
-            u8 fb[MAX_ROAD_UTF8];
-            u32 fblen = 0;
-            if (eta_len > 0) {
-                /* "도착 예정 " (UTF-8: 14 bytes) + ETA */
-                static const u8 prefix[] = {
-                    0xeb, 0x8f, 0x84, 0xec, 0xb0, 0xa9, 0x20,
-                    0xec, 0x98, 0x88, 0xec, 0xa0, 0x95, 0x20
-                };
-                u32 plen = sizeof(prefix);
-                copy_bytes(fb, prefix, plen);
-                u32 copy_e = (eta_len > (MAX_ROAD_UTF8 - 1U - plen)) ? (MAX_ROAD_UTF8 - 1U - plen) : eta_len;
-                copy_bytes(fb + plen, eta_utf8, copy_e);
-                fblen = plen + copy_e;
-                fb[fblen] = 0;
-            } else if (dest_m > 0U) {
-                static const u8 aa_lbl[] = "Android Auto";
-                fblen = 12U;
-                copy_bytes(fb, aa_lbl, fblen);
-                fb[fblen] = 0;
-            }
-            if (fblen > 0) {
-                set_dest_if_changed(fb, fblen);
+            if (!have_real_dest) {
+                u8 fb[MAX_ROAD_UTF8];
+                u32 fblen = 0;
+                if (eta_len > 0) {
+                    /* "도착 예정 " (UTF-8: 14 bytes) + ETA */
+                    static const u8 prefix[] = {
+                        0xeb, 0x8f, 0x84, 0xec, 0xb0, 0xa9, 0x20,
+                        0xec, 0x98, 0x88, 0xec, 0xa0, 0x95, 0x20
+                    };
+                    u32 plen = sizeof(prefix);
+                    copy_bytes(fb, prefix, plen);
+                    u32 copy_e = (eta_len > (MAX_ROAD_UTF8 - 1U - plen)) ? (MAX_ROAD_UTF8 - 1U - plen) : eta_len;
+                    copy_bytes(fb + plen, eta_utf8, copy_e);
+                    fblen = plen + copy_e;
+                    fb[fblen] = 0;
+                } else if (dest_m > 0U) {
+                    static const u8 aa_lbl[] = "Android Auto";
+                    fblen = 12U;
+                    copy_bytes(fb, aa_lbl, fblen);
+                    fb[fblen] = 0;
+                }
+                if (fblen > 0) {
+                    set_dest_if_changed(fb, fblen);
+                }
             }
         }
     }
 
     /* Non-blocking flush of any pending destination (real 0x8006 or ETA fallback) */
-    if (g_nav_active) {
+    q_lock();
+    nav_on = g_nav_active;
+    q_unlock();
+    if (nav_on) {
         maybe_emit_dest();
     }
 }
@@ -3235,8 +3389,10 @@ void _ZN18AudioSinkCallbacks21playbackStartCallbackEi(void *this_ptr, i32 sessio
     void *sink = this_ptr ? *(void * const *)((const u8 *)this_ptr + 4) : 0;
     i32 stype = sink ? *(const i32 *)((const u8 *)sink + 0x18) : 0;
     if (stype == 1 && is_aa_guidance_suppressed()) {
+        q_lock();
         g_suppressed_guid_active = 1;
         g_suppressed_guid_sid = session_id;
+        q_unlock();
         char buf[128];
         char *p = put_ts(buf);
         p = put_str(p, "SUPPRESS_AA_GUIDANCE_START sid=");
@@ -3256,9 +3412,13 @@ void _ZN18AudioSinkCallbacks21dataAvailableCallbackEiyPhj(
     resolve_syms();
     void *sink = this_ptr ? *(void * const *)((const u8 *)this_ptr + 4) : 0;
     i32 stype = sink ? *(const i32 *)((const u8 *)sink + 0x18) : 0;
-    if (stype == 1 &&
-        ((g_suppressed_guid_active && session_id == g_suppressed_guid_sid) ||
-         is_aa_guidance_suppressed())) {
+    i32 suppressed_hit = 0;
+    if (stype == 1) {
+        q_lock();
+        suppressed_hit = (g_suppressed_guid_active && session_id == g_suppressed_guid_sid) ? 1 : 0;
+        q_unlock();
+    }
+    if (stype == 1 && (suppressed_hit || is_aa_guidance_suppressed())) {
         void *msink = *(void * const *)((const u8 *)sink + 0x10);
         if (msink && g_real_ack_frames) {
             g_real_ack_frames(msink, session_id, 1U);
@@ -3274,16 +3434,24 @@ void _ZN18AudioSinkCallbacks20playbackStopCallbackEi(void *this_ptr, i32 session
     resolve_syms();
     void *sink = this_ptr ? *(void * const *)((const u8 *)this_ptr + 4) : 0;
     i32 stype = sink ? *(const i32 *)((const u8 *)sink + 0x18) : 0;
-    if (stype == 1 && g_suppressed_guid_active && session_id == g_suppressed_guid_sid) {
-        g_suppressed_guid_active = 0;
-        *((u8 *)sink + 0x2d) = 0;
-        char buf[128];
-        char *p = put_ts(buf);
-        p = put_str(p, "SUPPRESS_AA_GUIDANCE_STOP sid=");
-        p = put_i32(p, session_id);
-        p = put_char(p, '\n');
-        log_line(buf, (i32)(p - buf));
-        return;
+    if (stype == 1) {
+        i32 suppress_stop = 0;
+        q_lock();
+        if (g_suppressed_guid_active && session_id == g_suppressed_guid_sid) {
+            g_suppressed_guid_active = 0;
+            suppress_stop = 1;
+        }
+        q_unlock();
+        if (suppress_stop) {
+            *((u8 *)sink + 0x2d) = 0;
+            char buf[128];
+            char *p = put_ts(buf);
+            p = put_str(p, "SUPPRESS_AA_GUIDANCE_STOP sid=");
+            p = put_i32(p, session_id);
+            p = put_char(p, '\n');
+            log_line(buf, (i32)(p - buf));
+            return;
+        }
     }
     if (g_real_audio_play_stop) {
         g_real_audio_play_stop(this_ptr, session_id);
@@ -3472,9 +3640,14 @@ i32 _ZN9VideoSink25addSupportedConfigurationEiiiii(
 /* 4. NavigationStatusEndpoint::addDiscoveryInfo */
 void _ZN24NavigationStatusEndpoint16addDiscoveryInfoEP24ServiceDiscoveryResponse(void *this_ptr, void *sdr) {
     resolve_syms();
-    if (g_nav_active || g_pending_clear) {
+    i32 stale_session = 0;
+    q_lock();
+    stale_session = (g_nav_active || g_pending_clear) ? 1 : 0;
+    q_unlock();
+    if (stale_session) {
         handle_aa_session_teardown("CLEAR_ON_DISCOVERY_STALE");
     }
+    q_lock();
     g_nav_ep = this_ptr;
     g_started_ep = 0;
     g_boot_complete_sent = 0;
@@ -3488,6 +3661,7 @@ void _ZN24NavigationStatusEndpoint16addDiscoveryInfoEP24ServiceDiscoveryResponse
     g_have_f4_tx = 0;
     g_f4_reconfirm_pending = 0;
     g_f4_reconfirm_armed = 0;
+    q_unlock();
 
     if (this_ptr) {
         char buf[160];
@@ -3598,6 +3772,8 @@ void _ZN20ProtocolEndpointBase15onChannelClosedEh(void *this_ptr, u8 chan) {
         }
     }
     if (this_ptr != 0 && this_ptr == g_nav_ep) {
+        i32 do_idle_clear = 0;
+        q_lock();
         g_started_ep = 0;
         g_boot_complete_sent = 0;
         g_oem_navi_took_over = 0;
@@ -3613,6 +3789,10 @@ void _ZN20ProtocolEndpointBase15onChannelClosedEh(void *this_ptr, u8 chan) {
             g_pending_clear = 0;
             g_need_reconnect_idle_clear = 1;
             reset_turn_dist_state();
+            do_idle_clear = 1;
+        }
+        q_unlock();
+        if (do_idle_clear) {
             emit_idle_clear("CLEAR_ON_CHANNEL_CLOSED");
         } else {
             log_simple("NAV_CHAN_CLOSED (already idle)");
@@ -4064,14 +4244,14 @@ i32 socket(i32 domain, i32 type, i32 protocol) {
     if (!g_real_socket) return -1;
     i32 fd = g_real_socket(domain, type, protocol);
     if (domain == PF_CAN && fd >= 0 && fd < 512) {
-        g_app_can_fd_bits[fd >> 5] |= (1U << (fd & 31));
+        __sync_fetch_and_or(&g_app_can_fd_bits[fd >> 5], (1U << (fd & 31)));
     }
     return fd;
 }
 
 i32 close(i32 fd) {
     if (fd >= 0 && fd < 512) {
-        g_app_can_fd_bits[fd >> 5] &= ~(1U << (fd & 31));
+        __sync_fetch_and_and(&g_app_can_fd_bits[fd >> 5], ~(1U << (fd & 31)));
     }
     if (!g_real_close) g_real_close = (fn_close_t)dlsym(RTLD_NEXT, "close");
     if (g_real_close) return g_real_close(fd);
@@ -4080,7 +4260,7 @@ i32 close(i32 fd) {
 
 i32 write(i32 fd, const void *buf, u32 count) {
     if (count == 16U && fd >= 0 && fd < 512 && buf &&
-        (g_app_can_fd_bits[fd >> 5] & (1U << (fd & 31)))) {
+        (__sync_fetch_and_or(&g_app_can_fd_bits[fd >> 5], 0U) & (1U << (fd & 31)))) {
         u32 id = ((const u32 *)buf)[0] & 0x7FFU;
         const u8 *d = ((const u8 *)buf) + 8;
         if (id == 0x114U && (d[0] == 0x65U || d[0] == 0x6FU)) {
@@ -4257,9 +4437,10 @@ void *dbus_connection_send_with_reply_and_block(void *conn, void *msg, i32 timeo
         }
 
         if (g_blk_get_serial && g_blk_set_serial && g_blk_get_serial(msg) == 0U) {
-            g_bridge_fake_serial++;
-            if (g_bridge_fake_serial == 0U) g_bridge_fake_serial = 1U;
-            g_blk_set_serial(msg, g_bridge_fake_serial);
+            u32 fake_serial = __sync_add_and_fetch(&g_bridge_fake_serial, 1U);
+            if (fake_serial == 0U) fake_serial = __sync_add_and_fetch(&g_bridge_fake_serial, 1U);
+            if (fake_serial == 0U) fake_serial = 1U;
+            g_blk_set_serial(msg, fake_serial);
         }
         return g_blk_new_method_return ? g_blk_new_method_return(msg) : (void *)0;
     }
