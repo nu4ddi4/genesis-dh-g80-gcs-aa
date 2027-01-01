@@ -16,7 +16,7 @@
 
 ### Layer 3: 3-Strike 자동 부팅 루프 방지 (Watchdog)
 - `boot_hook.sh`는 부팅 시마다 `/usr_data/dh_gcs_v1/.boot_fail_count`를 1 증가시킵니다.
-- `post_boot.sh`가 부팅 후 +35초 시점에 `UIStateManagerDaemon`과 `dhavn_wm`이 정상 실행 중인지 확인하고, 정상이면 카운터를 `0`으로 리셋합니다.
+- `post_boot.sh`가 부팅 후 +35초 시점에 `UIStateManagerDaemon`, `dhavn_wm`, `AppProjection`(실제 실행 파일 `.real/AppProjection`)이 정상 실행 중인지 확인하고, 정상이면 카운터를 `0`으로 리셋합니다.
 - 만약 3회 연속 정상 부팅에 실패하면 **4번째 부팅부터 자동으로 오버레이를 건너뛰고 순정 DH로 부팅**합니다.
 - 원인 해결 후 SD 카드 최상위에 빈 파일 `RESET_GCS_WATCHDOG`를 넣고 재부팅하면 카운터가 다시 `0`으로 초기화됩니다.
 
