@@ -1,5 +1,5 @@
 /*
- * aa_hud_bridge.c - Android Auto -> Genesis DH 7" Cluster & HUD TBT Bridge (v48)
+ * aa_hud_bridge.c - Android Auto -> Genesis DH 7" Cluster & HUD TBT Bridge (v50)
  *
  * Pure -nostdlib i386 shared library (LD_PRELOAD inside AppProjection).
  * External dynamic symbols: ONLY dlsym@GLIBC_2.0 & dlopen@GLIBC_2.1 (libdl.so.2).
@@ -40,6 +40,7 @@ extern void *dlopen(const char *filename, int flag);
 #define __NR_getpid        20
 #define __NR_ioctl         54
 #define __NR_gettimeofday  78
+#define __NR_readlink      85
 #define __NR_socketcall    102
 #define __NR_nanosleep     162
 
@@ -190,6 +191,24 @@ static i32 str_eq(const char *a, const char *b) {
     }
     return (*a == *b) ? 1 : 0;
 }
+
+static u32 str_len(const char *s) {
+    u32 n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static i32 str_ends_with(const char *s, u32 slen, const char *suf) {
+    u32 flen = str_len(suf);
+    if (slen < flen) return 0;
+    u32 i;
+    for (i = 0; i < flen; i++) {
+        if (s[slen - flen + i] != suf[i]) return 0;
+    }
+    return 1;
+}
+
+static volatile i32 g_bridge_enabled = 0;
 
 static char *put_str(char *p, const char *s) {
     while (*s) *p++ = *s++;
@@ -2301,10 +2320,24 @@ static void resolve_blk_dbus_syms(void) {
 
 __attribute__((constructor))
 static void aa_hud_bridge_init(void) {
+    char exe[256];
+    i32 n = sys3(__NR_readlink, (i32)"/proc/self/exe", (i32)exe, (i32)(sizeof(exe) - 1U));
+    if (n > 0) {
+        exe[n] = '\0';
+        if (str_ends_with(exe, (u32)n, "/AppProjection") ||
+            str_ends_with(exe, (u32)n, "/test_bridge_harness") ||
+            str_ends_with(exe, (u32)n, "/test_bridge_real_dbus") ||
+            str_ends_with(exe, (u32)n, "/test_bridge_mock") ||
+            str_ends_with(exe, (u32)n, "/fake_receiver")) {
+            g_bridge_enabled = 1;
+        }
+    }
+    if (!g_bridge_enabled) return;
+
     char buf[160];
     char *p = put_ts(buf);
     i32 pid = sys0(__NR_getpid);
-    p = put_str(p, "BRIDGE_V49_LOADED pid=");
+    p = put_str(p, "BRIDGE_V50_LOADED pid=");
     p = put_i32(p, pid);
     p = put_char(p, '\n');
     log_line(buf, (i32)(p - buf));
@@ -4063,7 +4096,7 @@ i32 socket(i32 domain, i32 type, i32 protocol) {
     if (!g_real_socket) g_real_socket = (fn_socket_t)dlsym(RTLD_NEXT, "socket");
     if (!g_real_socket) return -1;
     i32 fd = g_real_socket(domain, type, protocol);
-    if (domain == PF_CAN && fd >= 0 && fd < 512) {
+    if (g_bridge_enabled && domain == PF_CAN && fd >= 0 && fd < 512) {
         g_app_can_fd_bits[fd >> 5] |= (1U << (fd & 31));
     }
     return fd;
@@ -4079,7 +4112,7 @@ i32 close(i32 fd) {
 }
 
 i32 write(i32 fd, const void *buf, u32 count) {
-    if (count == 16U && fd >= 0 && fd < 512 && buf &&
+    if (g_bridge_enabled && count == 16U && fd >= 0 && fd < 512 && buf &&
         (g_app_can_fd_bits[fd >> 5] & (1U << (fd & 31)))) {
         u32 id = ((const u32 *)buf)[0] & 0x7FFU;
         const u8 *d = ((const u8 *)buf) + 8;
@@ -4186,7 +4219,7 @@ void *dbus_connection_send_with_reply_and_block(void *conn, void *msg, i32 timeo
     resolve_blk_dbus_syms();
     const u8 *arr = 0;
     i32 n = 0;
-    if (msg && inspect_cantp_media_msg(msg, &arr, &n)) {
+    if (g_bridge_enabled && msg && inspect_cantp_media_msg(msg, &arr, &n)) {
         i32 is_clear = (n < 4 || arr[2] == 0U ||
                         (arr[2] == 2U && n >= 5 && arr[3] == 0U && arr[4] == 0U)) ? 1 : 0;
         if (is_clear) {

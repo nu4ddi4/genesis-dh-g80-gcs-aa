@@ -32,7 +32,7 @@ body:
     id: version
     attributes:
       label: 설치 버전 및 DPI 설정
-      placeholder: "예: v1.2.2 / 기본 190 (또는 AA_DPI.txt=160)"
+      placeholder: "예: v1.2.3 / 기본 190 (또는 AA_DPI.txt=160)"
     validations:
       required: true
 

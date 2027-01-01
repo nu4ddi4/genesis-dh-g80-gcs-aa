@@ -16,16 +16,21 @@
   },
   "patches": [
     {
-      "output_name": "UIStateManagerDaemon_v28",
+      "output_name": "UIStateManagerDaemon_v30",
       "source_type": "rootfs",
       "source_path": "/app/bin/UIStateManagerDaemon",
-      "description": "DH18MY BDVer=5, CarPlay/AA enable, WDT/CPU fixes, audio/HMI & cluster routing patches (v4->v28)",
+      "description": "DH18MY BDVer=5, CarPlay/AA enable & Home icon order fix, WDT/CPU fixes, CheckUpgradeVersion DH bypass (no boot auto-popup), /app/bin/AppNavi redirect (v4->v30)",
       "stock_size": 2864708,
       "stock_md5": "de7c73b4671218dffea70ae4586be896",
       "stock_sha256": "39d3c6574a42d1ecaa2f443dfd889a0e42c47ba9866850756dc2f4f7e4cdb5a3",
-      "patched_md5": "f663b2f20b7b9cd1309d459e58469df1",
-      "patched_sha256": "488426b13a1be537201324add0295bc6ce22ffb37d4d85f2651a81f955012f93",
+      "patched_md5": "6c49c3291ef54c2b90faf5bda43fee4c",
+      "patched_sha256": "fe8c7a2a721f2f55a54e17d2521d4b9e0b00da0922adcb1ef6a9ce1531879902",
       "spans": [
+        {
+          "offset": 307144,
+          "old": "0f8521040000",
+          "new": "909090909090"
+        },
         {
           "offset": 442627,
           "old": "0f84b7000000",
@@ -52,9 +57,19 @@
           "new": "b001909090"
         },
         {
+          "offset": 452918,
+          "old": "e879c5f9ff",
+          "new": "e875720000"
+        },
+        {
           "offset": 452997,
           "old": "e8e632fbff",
           "new": "b001909090"
+        },
+        {
+          "offset": 453279,
+          "old": "e810c4f9ff",
+          "new": "e80c710000"
         },
         {
           "offset": 475144,
@@ -74,7 +89,12 @@
         {
           "offset": 482195,
           "old": "66c745d420008b9564ffffff891424e81d5ef9ff89c6c7442404ffffffffc70424109f2708e8274bf9ff8945c48d45c08d55d489542418c74424140a000000c7442410000000008974240889f2c1fa1f8954240c8d55c489542404890424e83e4af9ff8d6424fcc7442408200000008d45c0894424048b83dc110000890424e81d49f9ff8b45c0f0ff080f95c284d2750b8b45c0890424e8e55bf9ff8b45c4f0ff080f95c284d275258b45c4890424e8cd5bf9ffeb18",
-          "new": "8b9564ffffffc744240401000000891424e8cb41f9ffe9b30000009090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090"
+          "new": "8b9564ffffffc744240401000000891424e8cb41f9ffe9b300000090905589e583ec28c744240400dc0b088d45fc890424e84786f9ff8b45148944240c8b4510894424088d45fc894424048b4508890424e8cb52f9ff8d45fc890424e8c484f9ffc9c3909090909090909090902f6170702f62696e2f4170704e617669009090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090"
+        },
+        {
+          "offset": 715998,
+          "old": "75",
+          "new": "eb"
         },
         {
           "offset": 850207,
@@ -122,6 +142,16 @@
           "new": "02"
         },
         {
+          "offset": 986358,
+          "old": "8b43088b809c1600008b9094000000899550ffffffc7442464000000008d7c24048d7584b918000000f3a5890424e849c905008b43088b809c160000890424e80eaa050084c074138b43088b809c160000c7809400000003000000",
+          "new": "8b43088b809c1600008b9094000000899550ffffff890424e835aa050084c074138b43088b809c160000c78094000000030000008b43088b809c160000c7442464000000008d7c24048d7584b918000000f3a5890424e821c90500"
+        },
+        {
+          "offset": 988459,
+          "old": "8b43088b809c1600008b908c00000089954cffffffc7442464000000008d7c2404b9180000008bb554fffffff3a5890424e835bf05008b43088b809c160000890424e8c8a1050084c074138b43088b809c160000c7808c00000003000000",
+          "new": "8b43088b809c1600008b908c00000089954cffffff890424e8f2a1050084c074138b43088b809c160000c7808c000000030000008b43088b809c160000c7442464000000008d7c2404b9180000008bb554fffffff3a5890424e80dbf0500"
+        },
+        {
           "offset": 1137410,
           "old": "5e02",
           "new": "e314"
@@ -145,6 +175,11 @@
           "offset": 1201835,
           "old": "8b450c39f8",
           "new": "e94c19ffff"
+        },
+        {
+          "offset": 1256817,
+          "old": "75",
+          "new": "eb"
         },
         {
           "offset": 1695801,
@@ -417,15 +452,15 @@
       ]
     },
     {
-      "output_name": "APPNAVI_v24",
+      "output_name": "APPNAVI_v25",
       "source_type": "update_dir",
       "source_path": "BIN/APPNAVI",
-      "description": "Navigation compatibility, frame pacing, and HUD/cluster TBT coexistence patches (v13->v24)",
+      "description": "Navigation compatibility, frame pacing, HUD/cluster TBT coexistence, and DH SCC auto-deceleration trigger fix (v13->v25)",
       "stock_size": 5993104,
       "stock_md5": "e248deb8c479fc68d8f7d3611497c3d5",
       "stock_sha256": "7aa23ee2555c8463c29481db4d1a9e26826c009052d7184ef823f9c2843a7d79",
-      "patched_md5": "f346209069c989cb18074f8ab30faaa6",
-      "patched_sha256": "d330ba35238d6d0ba5d19e70294285435b9791b4f9bcdc551516e6f5e8b7ca87",
+      "patched_md5": "8ba762748e8555956bbe26e59bf5f062",
+      "patched_sha256": "da8cdbda52e4992bae019085f84f3d885c959851b009755a6e3af4743c336e15",
       "spans": [
         {
           "offset": 146497,
@@ -441,6 +476,11 @@
           "offset": 148263,
           "old": "7457",
           "new": "9090"
+        },
+        {
+          "offset": 549196,
+          "old": "76",
+          "new": "eb"
         },
         {
           "offset": 3871359,
@@ -897,15 +937,15 @@
       ]
     },
     {
-      "output_name": "librpmclient_v17.so",
+      "output_name": "librpmclient_v18.so",
       "source_type": "rootfs",
       "source_path": "/app/lib/librpmclient.so.1.0.0",
-      "description": "Cross-process audio resource/volume label & mixer state arbitration (/tmp/.dh_pm/.dh_m0/.dh_m1)",
+      "description": "Cross-process audio resource/volume label & mixer state arbitration (/tmp/.dh_pm/.dh_m0/.dh_m1) + preserve Navi Effect modes 0x70/0x71 in RPMClientSetAudioVolume",
       "stock_size": 57888,
       "stock_md5": "3732a8496e27a218cefd22aeba153a4e",
       "stock_sha256": "4977b557f0065ad774235879d9002017125548865e88b370ea1a8b897c20befc",
-      "patched_md5": "b6dc874e65ff01ffb5cd8efa24885625",
-      "patched_sha256": "a9917b84e713ef562b6c5f714a8fd5d04deae0db30d37ad73456a0f3283521d6",
+      "patched_md5": "dcfb9eff6aebd645076c22f3f6664609",
+      "patched_sha256": "1dd81ef8b2a2a13b7682a4ab106ae8a6f89d002e259cf085f4ea03f967c9ab91",
       "spans": [
         {
           "offset": 20502,
@@ -963,9 +1003,14 @@
           "new": "ff2f746d702f2e64685f706d002f746d702f2e64685f6d30002f746d702f2e64685f6d3100"
         },
         {
+          "offset": 22392,
+          "old": "8b45cc890424e8f9dfffffebb18d76008b45d0890424e8e9dfffffeb94",
+          "new": "508b44241080380f720d80387074088038717403c6000058e927e2ffff"
+        },
+        {
           "offset": 35621,
           "old": "93ae",
-          "new": "16cc"
+          "new": "4fcc"
         },
         {
           "offset": 35700,

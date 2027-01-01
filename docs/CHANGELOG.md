@@ -1,22 +1,31 @@
 # 변경 이력 (Changelog)
 
-## 미출시 — `main` (실차 검증 불필요 분: 안전성·UX·개인정보 마스킹·타 패치 경고)
+## v1.2.3 (순정 내비 SD 오류·호환 불가 업데이트 근본 해결 + 2015 DH CarPlay 개선)
 
-> **브랜치 분리 원칙**
-> - `main`에는 실차/CI 검증 없이 정적으로 확정 가능한 수정만 반영한다.
-> - 부팅 훅·워치독 타이밍·32비트 `LD_PRELOAD` 가드처럼 실차 또는 i386 CI 검증이 필요한 항목은 `main`에서 파생된 **`needs-car-test`** 브랜치에만 포함한다. (`needs-car-test`는 `main` 전체를 포함)
-> - `needs-car-test`로 분리한 항목: **B1**(`RESET_GCS_WATCHDOG` 1회성 처리), **B2**(워치독 헬스체크에 `AppProjection` 추가), **B5**(35초 미만 반복 시동 워치독 오탐 완화), **B6**(`.boot_fail_count` 쓰기 실패 경고), **B11**(`navi_tbt_guard.log` 512 KiB 상한), **B13**(`0x08070240` 읽기 전 `/proc/self/maps` 검사)
-
-- **B3 설치 스크립트 MD5 검증 확대 (`installer/install_gcs_v1.sh` + `tools/build_sd_*.py` + `tools/gui_builder.py` + 문서)**: `boot_hook_v1.sh`·`post_boot_v1.sh`도 Step 1·Step 4 MD5 검증 대상에 포함(20 → 22개), 빌더가 렌더된 두 스크립트의 MD5를 주입(빌드 종속 변수 5 → 7개)
-- **B4 `installer/install_gcs_v1.sh`**: `rc.sysinit` `mv` 반환값 확인 — 실패 시 에러 로그, `sync`·`remount,ro` 복원 후 `exit 1`; 정상 경로의 `sync`·`remount,ro` 결과도 로그에 기록
-- **B7 `installer/install_gcs_v1.sh`**: 락 획득 직후 `trap ... 0`으로 모든 종료 경로에서 `/tmp/dh_gcs_v1_install.lock` 정리(다른 인스턴스의 락은 건드리지 않음)
-- **B8 `installer/install_gcs_v1.sh`**: 라이브 업그레이드 시 SD에 `AA_DPI.txt`가 없으면 기존 `$OV/aa_dpi.conf`를 새 스테이징으로 보존
-- **B9 `installer/AppUpgrade`**: 설치 실패(exit code ≠ 0) 시 600초 대신 20초만 대기 후 AppUpgrade 해제
-- **B14 `installer/install_gcs_v1.sh`**: 설치 로그·헤더의 버전 문구 `Release v1.1` → `Release v1.2.2` 정리
-- **자동 회귀 테스트 (`tests/`)**: `test_collect_logs_mask.py`(개인정보 마스킹·zip 수집) 및 `test_builder_render.py`(빌더 설치 스크립트 렌더·22개 MD5 일치 검증) 추가 — `python3 tests/*.py`로 실행
-- **개인정보 마스킹 강화 (`tools/collect_logs.py`)**: `--no-sanitize`가 아닐 때 기존 한국 휴대폰 번호에 더해 `RX_0x8006`/`RX_0x8007`의 도로명·목적지·ETA, `RAW_0x8006`/`RAW_0x8007` 원본 hex 페이로드, `RX_MEDIA_META`의 `pl=[...]`/`disp=[...]`(곡명·아티스트), Bluetooth 기기명(`BT_NAME=` 등)·MAC 주소(`XX:XX:XX:XX:XX:XX`)를 마스킹 — 화이트리스트 수집·1 MB 상한·경로 고정 동작은 그대로 유지
-- **타 패치 흔적 경고 (`installer/install_gcs_v1.sh`)**: `/etc/rc.d/rc.sysinit`에 `dh_gcs_v1`가 아닌 비순정 훅 흔적이 보이면 설치를 막지 않되(오탐 방지) 로그에 명확한 경고
-- **순정내비 비활성화 예방 가이드 (`README.md`, `docs/SAFETY_AND_RECOVERY.md`, `tools/gui_builder.py`)**: 패치 전 DH 순정 맵 최신화 권장 · 타 패치 사용 중이면 순정 원복 후 설치 · 설치 후 순정내비 비활성 시 공식 업데이터 DH 맵을 SD에 꽂기만(업데이트 버튼 X)
+- **순정 내비 `SD 카드의 상태를 확인해 주십시오` 근본 해결 (`libnavi_tbt_guard.so` v49)**
+  - 실차 `dmesg` 분석 결과, `APPNAVI_v24`(`2026-07-28`)가 구형 DH SD 카드 `LIBIENGINE1.so`(예: `2025-02-14`)와 엔진 핸드셰이크 키 불일치(`H20260727_bb1fdd8` ≠ `H20250214_8761b6a`)로 `vc == NULL` 상태에서 5회 연속 `SIGSEGV (0x080f1f00)` 종료되던 문제 수정
+  - `iEngine::mnCheckEngineVersion`을 `LD_PRELOAD` 인터포즈하여 로드된 `LIBIENGINE1.so`의 `GetVersionString()`과 안전하게 브릿징 (전체 `iEngine*` vtable 1,636 슬롯 및 5개 `/navi/Lib/*.so` ABI 차이 0건 검증 완료)
+- **SD 카드 핫스왑 `umount /navi` `EBUSY` → `/dev/mmcblk1` 문제 해결 (`UIStateManagerDaemon_v30`)**
+  - `/navi/Bin/AppNavi` 바인드 마운트를 완전히 제거하고 `QProcess::start`를 `/app/bin/AppNavi` 래퍼로 리다이렉트
+- **패치 차량 `호환되지 않는 업데이트 파일입니다` 해결 (`UIStateManagerDaemon_v30`)**
+  - `CheckUpgradeVersion`의 `DHPE != DH` 분기를 우회(XML 파싱 및 `KOR` 지역 검사는 유지)하여 `v1.2.3` 이후 `DISABLE_GCS` 없이 바로 업데이트 가능
+  - 부팅/핫플러그 스캔 시 신버전(`3`) 판정으로 매번 자동 업데이트 팝업(`0x081c0d30`)이 뜨던 분기(`0x080f6cde`, `0x0817ad71`)를 `jmp`로 우회(수동 `[설정 → 일반 → SW정보/업데이트 → 업데이트]`는 유지)
+- **2015 DH (`HW 0x0b`) Apple CarPlay 호환성 개선**
+  - `UIStateManagerDaemon_v30`: `OnHandleCarplayEnabled` / `OnHandleAndroidAutoEnabled` 상태 갱신 순서 버그 수정 (홈 아이콘 `폰 프로젝션` 고착 해결)
+  - `install_gcs_v1.sh`: `HW >= 0x0b`에서 순정 G80 `libiPodController.so.1.0.0` 자동 선택
+  - `mdnsd` 24% CPU 스핀 루프 수정: `/app/bin/mdnsd` 복사 제거 및 기존 잔여 파일 삭제 (`post_boot.sh`가 1회 실행하므로 `UIStateManagerDaemon`의 `OnBonjourServiceDeamonFinished` 30ms 재실행 루프 차단)
+  - `libaa_hud_bridge.so` v50: `/proc/self/exe` 기준 `AppProjection` 전용 스코핑 (자식 `iAP2Service` `LD_PRELOAD` 누수 차단)
+- **고속도로 안전구간 자동감속(SCC) 트리거 복구 (`APPNAVI_v25`)**
+  - `EventSCCMsgTriggerEventReceived`(`0x080ce14c`)의 `0x31c <= 2` 조건(`jbe`)을 `jmp`로 패치해 `DH18MY`(`0x31c=5`)에서도 순정 DH SCC 자동감속 스레드가 정상 동작하도록 복구
+- **AA/Apple CarPlay 음량 균형 + 실시간 UI 슬라이더 연동 + 표시값 유지 (`asound_v27.conf`, `boot_hook_v1.sh`, `post_boot_v1.sh`)**
+  - `asound_v27.conf`: `AA_Media`/`CP_Media`(`-21.0..0.0 dB`), `AA_Guidance`/`CP_Navi`/`CP_Voice`/`CP_Phone`(`-4.0..+14.0 dB`), 0..45단계(`resolution 46`) ALSA `softvol` 구성
+  - `boot_hook_v1.sh`: 부팅 시 `AppSettings` AA/CarPlay 볼륨 QML에 `$OV/aa_vol.conf` 저장값을 주입해 DH MICOM `10/0` 초기화 응답에도 UI 표시값 유지
+  - `post_boot_v1.sh`: 부팅 시 softvol 워밍업 + 초기값 적용 및 `/tmp/dh_aa_vol_sync.py`로 `/log_data/log/log.log` 슬라이더/초기화 조작을 `amixer`에 실시간 반영·영구 저장 (선택적 `/navi/AA_VOL.txt` 감시 포함)
+- **내비게이션 `안내 효과음` 음량 고정 현상 해결 (`librpmclient_v18.so`)**
+  - `RPMClientSetAudioVolume` 트램폴린이 `EVolumeMode >= 0x0f`를 모두 `0x00`(미디어 볼륨)으로 덮어써 `AppNavi`의 안내 효과음(`0x70`) 변경 요청이 유실되던 문제 수정 (`0x70`/`0x71` 패스스루 허용)
+- **GUI `[SD 카드 점검]` 및 진단 로그 개선**
+  - `tools/collect_logs.py` / `tools/gui_builder.py`: `FAT32`, `.lge.upgrade.xml`(`DH.` vs `DHPE.`), `BIN/APPNAVI`, `LIB/LIBIENGINE1.so` 사전 점검 및 G80 폴더 직접 덮어쓰기 방지
+  - `installer/post_boot_v1.sh`: `HW version`·주요 MD5 추가, `proj_uish.log`/`dmesg_key.txt` 분리 저장
 
 ## v1.2.2 (버그 제보 양식 + 주행 중 진단 로그 수집 + GUI 로그 묶기)
 

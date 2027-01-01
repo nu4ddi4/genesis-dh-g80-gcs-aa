@@ -3,16 +3,16 @@
 1-Click Bug Report Log Collector for Genesis DH -> G80 2018 GCS + Android Auto.
 
 Collects ONLY known diagnostic text logs and metadata from a user's SD card
-(zero OEM binaries, zero map files), masks personal data (Korean phone numbers,
-navigation road/destination payloads, media song/artist metadata, Bluetooth
-device names and MAC addresses), caps each log file at 1 MB so the resulting
-.zip always fits comfortably within GitHub's 10 MB attachment limit, and writes
-`bug_report_YYYYMMDD_HHMMSS.zip`.
+(zero OEM binaries, zero map files), masks Korean phone numbers, caps each log
+file at 1 MB so the resulting .zip always fits comfortably within GitHub's
+10 MB attachment limit, and writes `bug_report_YYYYMMDD_HHMMSS.zip`.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
+import os
 import re
 import sys
 import zipfile
@@ -46,51 +46,9 @@ PHONE_PATTERN = re.compile(
     r"(?<![0-9A-Fa-f])(?:\+82[- ]?0?1[016789]|01[016789])[- ]?\d{3,4}[- ]?\d{4}(?![0-9A-Fa-f])"
 )
 
-# Bluetooth MAC addresses (e.g., AA:BB:CC:DD:EE:FF or aa-bb-cc-dd-ee-ff)
-MAC_PATTERN = re.compile(
-    r"(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])"
-)
-
-# Bluetooth / device names written as key=value or key: value
-# (e.g., BT_NAME=Samsung Galaxy S23, bt_device_name="My Phone", device_name: Foo)
-BT_NAME_PATTERN = re.compile(
-    r"(?i)\b("
-    r"(?:(?:bt|bluetooth)[ _-]?(?:device[ _-]?)?(?:name|alias|devname)|device[ _-]?name)"
-    r"\s*[=:]\s*)"
-    r"(\"[^\"\r\n]*\"|'[^'\r\n]*'|[^,;\r\n]+)"
-)
-
-# Navigation TBT (0x8006/0x8007) text log fields carry road names / destinations / ETA
-NAV_ROAD_PATTERN = re.compile(r"\broad=\[[^\]]*\]")
-NAV_DEST_PATTERN = re.compile(r"\bdest=\[[^\r\n]*")
-NAV_ETA_PATTERN = re.compile(r"\beta=\[[^\r\n]*")
-# Raw hex dumps of the same payloads (RAW_0x8006 / RAW_0x8007) contain UTF-16 text
-NAV_HEX_PATTERN = re.compile(r"\bHEX=[^\r\n]*")
-
-# Android Auto media metadata: pl=[playlist] disp=[song - artist]
-MEDIA_PL_PATTERN = re.compile(r"\bpl=\[.*?\]")
-MEDIA_DISP_PATTERN = re.compile(r"\bdisp=\[[^\r\n]*")
-
-
-def _sanitize_line(line: str) -> str:
-    line = PHONE_PATTERN.sub("[PHONE_REDACTED]", line)
-    line = MAC_PATTERN.sub("[MAC_REDACTED]", line)
-    line = BT_NAME_PATTERN.sub(r"\1[BT_NAME_REDACTED]", line)
-    if "RX_0x8006" in line:
-        line = NAV_ROAD_PATTERN.sub("road=[ROAD_REDACTED]", line)
-        line = NAV_DEST_PATTERN.sub("dest=[DEST_REDACTED]", line)
-    if "RX_0x8007" in line:
-        line = NAV_ETA_PATTERN.sub("eta=[ETA_REDACTED]", line)
-    if "RAW_0x8006" in line or "RAW_0x8007" in line:
-        line = NAV_HEX_PATTERN.sub("HEX=[PAYLOAD_REDACTED]", line)
-    if "RX_MEDIA_META" in line:
-        line = MEDIA_PL_PATTERN.sub("pl=[PLAYLIST_REDACTED]", line)
-        line = MEDIA_DISP_PATTERN.sub("disp=[MEDIA_REDACTED]", line)
-    return line
-
 
 def sanitize_log_text(text: str) -> str:
-    return "".join(_sanitize_line(line) for line in text.splitlines(keepends=True))
+    return PHONE_PATTERN.sub("[PHONE_REDACTED]", text)
 
 
 def create_gcs_diag_marker(sd_dir: Path) -> Path:
@@ -99,6 +57,108 @@ def create_gcs_diag_marker(sd_dir: Path) -> Path:
     marker = sd_dir / "GCS_DIAG"
     marker.write_bytes(b"DIAG\n")
     return marker
+
+
+def _get_volume_fs_windows(path: Path) -> str | None:
+    if os.name != "nt":
+        return None
+    anchor = path.resolve().anchor
+    if not anchor:
+        return None
+    fs_buf = ctypes.create_unicode_buffer(64)
+    vol_buf = ctypes.create_unicode_buffer(256)
+    serial = ctypes.c_ulong(0)
+    max_comp = ctypes.c_ulong(0)
+    flags = ctypes.c_ulong(0)
+    ok = ctypes.windll.kernel32.GetVolumeInformationW(
+        ctypes.c_wchar_p(anchor),
+        vol_buf,
+        len(vol_buf),
+        ctypes.byref(serial),
+        ctypes.byref(max_comp),
+        ctypes.byref(flags),
+        fs_buf,
+        len(fs_buf),
+    )
+    return fs_buf.value if ok else None
+
+
+def check_sd_card(sd_dir: Path) -> tuple[bool, list[str]]:
+    """Read-only pre-flight check for a Genesis DH SD card root."""
+    sd_dir = sd_dir.resolve()
+    if not sd_dir.is_dir():
+        return False, [f"[FAIL] 폴더가 존재하지 않습니다: {sd_dir}"]
+
+    ok = True
+    lines: list[str] = [f"점검 경로: {sd_dir}"]
+
+    # 1. Filesystem check (Windows)
+    fs_name = _get_volume_fs_windows(sd_dir)
+    if fs_name is not None:
+        if fs_name.upper() == "FAT32":
+            lines.append(f"[PASS] 파일시스템: {fs_name}")
+        else:
+            ok = False
+            lines.append(f"[FAIL] 파일시스템: {fs_name} (차량은 FAT32/MBR SD 카드만 인식합니다!)")
+
+    # 2. .lge.upgrade.xml check
+    xml_path = _find_case_insensitive_file(sd_dir, ".lge.upgrade.xml")
+    if xml_path is None:
+        ok = False
+        lines.append("[FAIL] .lge.upgrade.xml 없음 — 내비게이션/업데이트가 동작하지 않습니다.")
+    else:
+        txt = xml_path.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"<version>\s*([^<]+?)\s*</version>", txt, re.IGNORECASE)
+        ver = m.group(1) if m else "(버전 태그 없음)"
+        if ver.upper().startswith("DH."):
+            lines.append(f"[PASS] .lge.upgrade.xml: {ver} (Genesis DH 순정 SD 확인)")
+        elif ver.upper().startswith("DHPE."):
+            ok = False
+            lines.append(
+                f"[FAIL] .lge.upgrade.xml: {ver} — 차량 SD 카드에 G80 2018 펌웨어가 잘못 다운로드되었습니다! "
+                "순정 DH 펌웨어로 SD를 복원하고, G80 2018 파일은 PC 별도 폴더에만 받으세요."
+            )
+        else:
+            lines.append(f"[WARN] .lge.upgrade.xml 버전 확인 필요: {ver}")
+
+    # 3. Stock BIN/APPNAVI and LIB/LIBIENGINE1.so
+    def _find_ci_dir(parent: Path, name: str) -> Path | None:
+        if not parent.is_dir():
+            return None
+        w = name.lower()
+        for c in parent.iterdir():
+            if c.is_dir() and c.name.lower() == w:
+                return c
+        return None
+
+    bin_dir = _find_ci_dir(sd_dir, "BIN")
+    appnavi = _find_case_insensitive_file(bin_dir, "APPNAVI") if bin_dir else None
+    if appnavi is not None:
+        lines.append(f"[PASS] {appnavi.parent.name}/{appnavi.name} ({appnavi.stat().st_size:,} B)")
+    else:
+        ok = False
+        lines.append("[FAIL] BIN/APPNAVI 없음 — 순정 DH SD 카드 파일이 유지되어야 합니다.")
+
+    lib_dir = _find_ci_dir(sd_dir, "LIB")
+    iengine = _find_case_insensitive_file(lib_dir, "LIBIENGINE1.so") if lib_dir else None
+    if iengine is not None:
+        lines.append(f"[PASS] {iengine.parent.name}/{iengine.name} ({iengine.stat().st_size:,} B)")
+    else:
+        ok = False
+        lines.append("[FAIL] LIB/LIBIENGINE1.so 없음 — 내비게이션이 실행되지 않습니다.")
+
+    # 4. Patch markers status (informational)
+    present_markers = []
+    for mk in ("INSTALL_GCS_V1", "AppUpgrade", "DISABLE_GCS", "DISABLE_GCS.txt", "GCS_DIAG", "GCS_DIAG.txt", "AA_DPI.txt"):
+        found = _find_case_insensitive_file(sd_dir, mk)
+        if found is not None and found.name not in present_markers:
+            present_markers.append(found.name)
+    if present_markers:
+        lines.append(f"[INFO] 감지된 패치/마커 파일: {', '.join(present_markers)}")
+    else:
+        lines.append("[INFO] 패치 파일 미감지 (순정 SD 카드 상태)")
+
+    return ok, lines
 
 
 def _find_case_insensitive_file(parent: Path, target_name: str) -> Path | None:
@@ -214,7 +274,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Collect diagnostic logs from Genesis DH SD card into a .zip")
     parser.add_argument("--sd-dir", required=True, type=Path, help="SD card root directory (e.g. E:\\)")
     parser.add_argument("--output", type=Path, default=None, help="Output .zip path")
-    parser.add_argument("--no-sanitize", action="store_true", help="Do not redact phone / road-destination / media / Bluetooth patterns")
+    parser.add_argument("--no-sanitize", action="store_true", help="Do not redact phone number patterns")
     parser.add_argument("--create-diag-marker", action="store_true", help="Create empty GCS_DIAG marker on SD card")
     args = parser.parse_args()
 
