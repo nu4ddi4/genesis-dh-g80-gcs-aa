@@ -18,10 +18,13 @@ MD5_G80_MANUAL_TAR="f35ebfcf0c4de6a1627734961a5948a7"
 MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
 
-if ! mkdir /tmp/dh_gcs_v1_install.lock 2>/dev/null; then
+LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     echo "Another install_gcs_v1 instance is already running; exiting."
     exit 0
 fi
+# Lock acquired: release it on EVERY exit path from here on (never touch a lock owned by another instance)
+trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' 0
 
 OUTBASE="$1"
 [ -z "$OUTBASE" ] && OUTBASE="/navi"
