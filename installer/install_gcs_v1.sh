@@ -409,7 +409,21 @@ else
     cp -f /tmp/rc.sysinit.new "${RC}.tmp"
     chmod 755 "${RC}.tmp"
     if /bin/dash -n "${RC}.tmp" 2>/dev/null; then
-        mv "${RC}.tmp" "$RC"
+        if ! mv "${RC}.tmp" "$RC"; then
+            log "FATAL: mv ${RC}.tmp -> $RC FAILED! Original $RC is untouched; aborting before reboot."
+            rm -f "${RC}.tmp" /tmp/rc.sysinit.new 2>/dev/null || true
+            if sync; then
+                log "  sync OK after mv failure"
+            else
+                log "  WARNING: sync returned non-zero after mv failure!"
+            fi
+            if mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null; then
+                log "  Root filesystem remounted read-only after mv failure."
+            else
+                log "  WARNING: remount,ro on / FAILED after mv failure!"
+            fi
+            exit 1
+        fi
         log "  Atomically installed 1-line hook into $RC!"
     else
         log "FATAL: Final dash -n check failed! Leaving original $RC untouched."
@@ -420,9 +434,16 @@ else
     fi
     rm -f /tmp/rc.sysinit.new
 
-    sync
-    mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true
-    log "  Root filesystem remounted read-only:"
+    if sync; then
+        log "  sync completed OK after rc.sysinit update."
+    else
+        log "  WARNING: sync returned non-zero after rc.sysinit update!"
+    fi
+    if mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null; then
+        log "  Root filesystem remounted read-only:"
+    else
+        log "  WARNING: remount,ro on / FAILED! Root may still be read-write."
+    fi
     grep " / " /proc/mounts >> "$REPORT" 2>&1 || true
 fi
 
