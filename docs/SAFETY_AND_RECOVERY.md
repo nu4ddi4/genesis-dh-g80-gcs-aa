@@ -28,7 +28,7 @@
 
 ## 3. 설치 시 안전 검증 절차 (`install_gcs_v1.sh`)
 1. **Step 0**: `/usr_data` 여유 공간 검사 (콜드 재설치 시 기존 `dh_gcs_v1` 회수 가능 용량 포함 최소 1.2 GB 확보)
-2. **Step 1**: 시스템 변경 **전** 20개 페이로드 전체 MD5 검증 (1개라도 실패 시 즉시 중단)
+2. **Step 1**: 시스템 변경 **전** 22개 페이로드(boot_hook_v1.sh·post_boot_v1.sh 포함) 전체 MD5 검증 (1개라도 실패 시 즉시 중단)
 3. **Step 2**: 격리 폴더(`/usr_data/dh_gcs_v1` 또는 실행 중 업데이트 시 `${OV}_new`)에 스테이징
 4. **Step 3**: 스테이징된 바이너리/설정 17개 항목 MD5 재검증
 5. **Step 4**: `boot_hook.sh`, `post_boot.sh`, `AppProjection` 래퍼, `AppNavi.wrap`에 `/bin/dash -n` 문법 검사

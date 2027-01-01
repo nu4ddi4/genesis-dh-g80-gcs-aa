@@ -17,6 +17,8 @@ MD5_G80_PATCH_V3_TAR="baa83f3df74adcf612cfe86bf2481e5a"
 MD5_G80_MANUAL_TAR="f35ebfcf0c4de6a1627734961a5948a7"
 MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
+MD5_BOOT_HOOK_SH="ce2040d6537235c5a2a4d750538e7e18"
+MD5_POST_BOOT_SH="da208cae1d600296bfcbade739c5074a"
 
 LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -65,8 +67,8 @@ if [ -n "$AVAIL_KB" ] && [ "$EFF_AVAIL_KB" -lt 1200000 ] 2>/dev/null; then
     exit 1
 fi
 
-# Step 1: Strict MD5 Integrity Check of ALL 20 payload files BEFORE modifying anything
-log "Step 1: Verifying MD5 integrity of all 20 v1.1 payload files on $OUTBASE..."
+# Step 1: Strict MD5 Integrity Check of ALL 22 payload files BEFORE modifying anything
+log "Step 1: Verifying MD5 integrity of all 22 v1.1 payload files on $OUTBASE..."
 verify_md5() {
     f="$1"
     want="$2"
@@ -103,13 +105,15 @@ verify_md5 "$OUTBASE/librpmclient_v18.so" "dcfb9eff6aebd645076c22f3f6664609" || 
 verify_md5 "$OUTBASE/asound_v27.conf" "ce18a5e061447588917aeaf47051ee42" || FAIL=1
 verify_md5 "$OUTBASE/libaa_hud_bridge.so" "$MD5_AA_HUD_BRIDGE_SO" || FAIL=1
 verify_md5 "$OUTBASE/libnavi_tbt_guard.so" "$MD5_NAVI_TBT_GUARD_SO" || FAIL=1
+verify_md5 "$OUTBASE/boot_hook_v1.sh" "$MD5_BOOT_HOOK_SH" || FAIL=1
+verify_md5 "$OUTBASE/post_boot_v1.sh" "$MD5_POST_BOOT_SH" || FAIL=1
 
 if [ "$FAIL" -ne 0 ]; then
     log "FATAL: Payload verification FAILED! Aborting with ZERO system changes."
     sync
     exit 1
 fi
-log "Step 1: ALL 20 payload files passed MD5 verification!"
+log "Step 1: ALL 22 payload files passed MD5 verification!"
 
 # Step 2: Determine staging target (isolated /usr_data/dh_gcs_v1, or _new for atomic swap if v1.0 already mounted)
 OV="/usr_data/dh_gcs_v1"
@@ -344,6 +348,14 @@ fi
 cp -f "$OUTBASE/boot_hook_v1.sh" "$TARGET/boot_hook.sh"
 cp -f "$OUTBASE/post_boot_v1.sh" "$TARGET/post_boot.sh"
 chmod 755 "$TARGET/boot_hook.sh" "$TARGET/post_boot.sh"
+
+if ! verify_md5 "$TARGET/boot_hook.sh" "$MD5_BOOT_HOOK_SH" || \
+   ! verify_md5 "$TARGET/post_boot.sh" "$MD5_POST_BOOT_SH"; then
+    log "FATAL: Staged boot_hook.sh / post_boot.sh MD5 mismatch! Aborting."
+    rm -rf "$TARGET"
+    sync
+    exit 1
+fi
 
 if ! /bin/dash -n "$TARGET/boot_hook.sh" 2>&1 || \
    ! /bin/dash -n "$TARGET/post_boot.sh" 2>&1 || \

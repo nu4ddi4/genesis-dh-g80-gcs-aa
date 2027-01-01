@@ -14,7 +14,7 @@ Open-source, **DMCA-safe** persistent overlay installer, native C HUD/cluster br
 
 - **Windows 1-Click GUI 빌더 (`GenesisDH_Builder.exe` — WSL/터미널 불필요)**
   - 순수 Python 기반 LGU RSA+AES 복호화 + Partclone v1 + 읽기 전용 Ext4 파서 (`tools/native_extractor.py`)
-  - **임시 3.2 GB 이미지 미생성**, **WSL·Linux·관리자 권한 불필요**, 약 **20초** 만에 20/20 MD5 검증 SD 카드 패키지 생성
+  - **임시 3.2 GB 이미지 미생성**, **WSL·Linux·관리자 권한 불필요**, 약 **20초** 만에 22/22 MD5 검증 SD 카드 패키지 생성
   - GitHub Actions CI가 `libaa_hud_bridge.so`, `libnavi_tbt_guard.so`(오픈소스 MIT)와 `GenesisDH_Builder.exe`를 자동 빌드·테스트·배포
 - **Android Auto 화면 크기(DPI) 조절 (`v49` 신기능)**
   - `VideoSink::addSupportedConfiguration` 런타임 후킹으로 **100~260 DPI** 자유 조절 (`190`: 패치 기본값·추천, `240`: 순정 기본값, `160`: Coolwalk 넓은 분할화면)
@@ -76,7 +76,7 @@ genesis-dh-g80-gcs-aa/
 1. 현대자동차 내비게이션 업데이터로 `GENESIS_G80_2018_DIS_GCS` 폴더를 다운로드합니다.
 2. [GitHub Releases](https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/releases/latest)에서 **`GenesisDH_Builder.exe`** 를 내려받아 실행합니다.
 3. `GENESIS_G80_2018_DIS_GCS` 폴더 선택 → **Android Auto DPI 프리셋 선택** (기본: `190` 패치 기본값) → **[SD 카드 패키지 생성]** 클릭.
-4. 약 **20초** 후 `sd_output\` 폴더에 **20/20 MD5 검증**이 완료된 SD 카드 파일이 생성됩니다.
+4. 약 **20초** 후 `sd_output\` 폴더에 **22/22 MD5 검증**이 완료된 SD 카드 파일이 생성됩니다.
 
 *(Python 소스에서 직접 실행하려면 `pip install cryptography` 후 `python tools/gui_builder.py` 또는 `python tools/build_sd_native.py --g80-dir <경로> --bridge-dir <브릿지폴더> --aa-dpi 190`을 실행하세요.)*
 
@@ -96,7 +96,7 @@ sudo apt install -y libdbus-1-3:i386
 2. `HU/images/NP/rootfs.img`를 복호화해 필요한 파일만 직접 추출(네이티브 빌더는 3.2 GB 임시 파일 0개)
 3. 선언형 패치(`patches/binary_patches.json`, `patches/asound_patch.json`) 적용 및 **15/15 비트-정확 MD5 검증**
 4. 오픈소스 `libaa_hud_bridge.so`, `libnavi_tbt_guard.so` 스테이징/빌드(엄격한 32비트 ABI 게이트 + 단위/실제 D-Bus 테스트)
-5. 결정론적(deterministic) tar 패키지 생성, `install_gcs_v1.sh`의 빌드 종속 MD5 5개 자동 갱신, `AA_DPI.txt` 생성, **20/20 전체 MD5 검증**
+5. 결정론적(deterministic) tar 패키지 생성, `install_gcs_v1.sh`의 빌드 종속 MD5 7개 자동 갱신, `AA_DPI.txt` 생성, **22/22 전체 MD5 검증**
 
 ---
 
