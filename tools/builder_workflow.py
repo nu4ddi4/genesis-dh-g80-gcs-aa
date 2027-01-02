@@ -408,6 +408,26 @@ _SD_DYNAMIC_PINS = frozenset((
     "MD5_AA_HUD_BRIDGE_SO", "MD5_NAVI_TBT_GUARD_SO", "MD5_BOOT_HOOK_SH",
     "MD5_POST_BOOT_SH", "MD5_RECOVERY_GUARD_SH", "MD5_APPUPGRADE_SH",
 ))
+# Historical *official fork* templates, only for verifying existing SD files.
+# Keys pin the normalized installer SHA-256; each companion script is pinned
+# to the same release family. Never accept an older PC package for writing.
+_SD_PRIOR_TEMPLATES = {
+    # v27.1.2, v27.1.3, v27.1.4
+    "4ee0677d4aa04b7d8bff97dbfeb5b6bdef77bab4bf85e881cef5bc3eea59c5ff": {
+        "AppUpgrade": "af96cfb84fc25a7d602c33b3e46e99847a75982a59d99cd0c62d8252240c2bcb",
+        "boot_hook_v1.sh": "514a03cd2a185437f95138e3a45f95497f498c62a0716f5be7972397a0254638",
+        "post_boot_v1.sh": "1f6b654eafe7cd656df67e9351c93958c6340d2177496ccabaf0b2ba828dc073",
+        "recovery_guard_v1.sh": "aedb0ab28c85fb95d2342e7e49557d5a78ce8d9504edde2f5f1b59af15cdebc6",
+    },
+    # v27.1.5
+    "a277fe6c1ffca13a6043da9a853d8fa32b369b8ae409210c81a7b771814d353d": {
+        "AppUpgrade": "371a714c1599c75664f6f01060ba1bd3140781b57a2ca76f0e93499c4a07ad50",
+        "boot_hook_v1.sh": "514a03cd2a185437f95138e3a45f95497f498c62a0716f5be7972397a0254638",
+        "post_boot_v1.sh": "1f6b654eafe7cd656df67e9351c93958c6340d2177496ccabaf0b2ba828dc073",
+        "recovery_guard_v1.sh": "aedb0ab28c85fb95d2342e7e49557d5a78ce8d9504edde2f5f1b59af15cdebc6",
+    },
+}
+
 _SD_REQUIRED_PACKAGE = frozenset((*_SD_PAYLOADS, "install_gcs_v1.sh", "AppUpgrade",
                                   "INSTALL_GCS_V1", "HOW_TO_INSTALL.txt"))
 _SD_PACKAGE_NAMES = _SD_REQUIRED_PACKAGE | {"AA_DPI.txt"}
@@ -454,7 +474,8 @@ def _sd_package_hashes(root: Path, *, prior: bool = False) -> dict[str, tuple[st
 
     Build-specific pins are rendered by the PC builder, so compare the remaining
     script bytes to the bundled trusted template, rather than trusting arbitrary
-    assertions from an SD script. Older templates fail closed.
+    assertions from an SD script. Only pinned older release families may be
+    used to verify prior SD content, not new PC packages.
     """
     entries = _sd_root_entries(root)
     template_root = _sd_template_root()
@@ -481,8 +502,14 @@ def _sd_package_hashes(root: Path, *, prior: bool = False) -> dict[str, tuple[st
         return normalized, pins
 
     normalized, pins = normalize(raw)
+    historical = None
     if normalized != normalize(template)[0]:
-        raise ValueError("현재 빌더에서 검증할 수 없는 설치 스크립트입니다.")
+        import hashlib
+        if prior:
+            historical = _SD_PRIOR_TEMPLATES.get(hashlib.sha256(normalized).hexdigest())
+        if historical is None:
+            where = "SD 기존" if prior else "PC"
+            raise ValueError(f"{where} 패키지: 현재 빌더에서 검증할 수 없는 설치 스크립트입니다.")
 
     checks = {}
     for match in re.finditer(rb'verify_md5\s+"\$OUTBASE/([^"]+)"\s+"([^"]+)"', raw):
@@ -498,20 +525,25 @@ def _sd_package_hashes(root: Path, *, prior: bool = False) -> dict[str, tuple[st
         raise ValueError("PC 패키지 폴더에 알 수 없는 파일이 있습니다.")
     result = {}
 
-    def verify(name, *, md5=None, data=None):
+    def verify(name, *, md5=None, data=None, sha256=None):
         path = entries.get(name.casefold())
         if path is None:
             raise ValueError(f"패키지 파일 누락: {name}")
         digest = _sd_hash(path)
         if md5 is not None and digest[0] != md5:
             raise ValueError(f"패키지 MD5 불일치: {name}")
+        if sha256 is not None and digest[1] != sha256:
+            raise ValueError(f"이전 정식 스크립트 SHA-256 불일치: {name}")
         if data is not None and _sd_read_bounded(path, len(data)) != data:
             raise ValueError(f"패키지 파일 불일치: {name}")
         result[path.name] = digest
 
     for name, digest in checks.items():
         script = name in ("boot_hook_v1.sh", "post_boot_v1.sh", "recovery_guard_v1.sh")
-        verify(name, md5=digest, data=(template_root/name).read_bytes().replace(b"\r\n", b"\n") if script else None)
+        if script and historical is not None:
+            verify(name, md5=digest, sha256=historical[name])
+        else:
+            verify(name, md5=digest, data=(template_root/name).read_bytes().replace(b"\r\n", b"\n") if script else None)
     verify("install_gcs_v1.sh", data=raw)
     app_names = ["AppUpgrade"]
     marker_names = ["INSTALL_GCS_V1"]
@@ -526,7 +558,10 @@ def _sd_package_hashes(root: Path, *, prior: bool = False) -> dict[str, tuple[st
         raise ValueError("패키지 실행 진입점/마커 누락")
     app_data = (template_root / "AppUpgrade").read_bytes().replace(b"\r\n", b"\n")
     for name in app_names:
-        verify(name, md5=pins["MD5_APPUPGRADE_SH"], data=app_data)
+        if historical is not None:
+            verify(name, md5=pins["MD5_APPUPGRADE_SH"], sha256=historical["AppUpgrade"])
+        else:
+            verify(name, md5=pins["MD5_APPUPGRADE_SH"], data=app_data)
     for name in marker_names:
         verify(name, data=b"INSTALL_V1\n")
 
@@ -716,8 +751,15 @@ def copy_verified_package_to_sd(package: Path, target: SDWriteTarget, *, progres
     if current.kind == "map" and stock is None and stock_backup is None:
         raise ValueError("확인된 순정 AppUpgrade 또는 백업이 없습니다. 수동 확인이 필요합니다.")
 
+    # Keep byte-identical, exactly named non-trigger files in place. They
+    # remain part of both pre-publication and final full hash checks. Only
+    # changed/new files need staging space or backup renames.
+    trigger_keys = {"appupgrade", "appupgrade.installed", "install_gcs_v1", "install_gcs_v1.done"}
+    reused = {name: digest for name, digest in old.items()
+              if name.casefold() not in trigger_keys and source.get(name) == digest}
+    staged = {name: digest for name, digest in source.items() if name not in reused}
     needs_backup = stock is not None and stock_backup is None
-    total = sum(item[2] for item in source.values())
+    total = sum(item[2] for item in staged.values())
     if needs_backup:
         total += old[stock.name][2]
     if current.free_bytes < total + _SD_SPACE_MARGIN:
@@ -731,11 +773,10 @@ def copy_verified_package_to_sd(package: Path, target: SDWriteTarget, *, progres
     published = []
     made_backup = False
     root_started = False
-    trigger_keys = {"appupgrade", "appupgrade.installed", "install_gcs_v1", "install_gcs_v1.done"}
     try:
         _sd_hidden_dir(stage)
-        for index, (name, digest) in enumerate(source.items(), 1):
-            progress(5 + 60 * index // len(source), f"SD 임시 복사 검증: {name}")
+        for index, (name, digest) in enumerate(staged.items(), 1):
+            progress(5 + 60 * index // len(staged), f"SD 임시 복사 검증: {name}")
             _sd_copy_checked(package / name, stage / name, digest, target)
 
         if needs_backup:
@@ -749,12 +790,13 @@ def copy_verified_package_to_sd(package: Path, target: SDWriteTarget, *, progres
         if stock_backup is not None and _sd_hash(stock_backup)[1] != _SD_OEM_APPUPGRADE_SHA256:
             raise ValueError("순정 백업이 변경되었습니다.")
 
-        if old:
+        replaced = {name: digest for name, digest in old.items() if name not in reused}
+        if replaced:
             _sd_hidden_dir(backup)
             made_backup = True
         # Disable active patch entry first, then install marker. Rename old
-        # files without deletion, even when bytes are identical.
-        order = sorted(old, key=lambda name: (0 if name.casefold() == "appupgrade" else
+        # replaced files without deletion; verified reused files stay in place.
+        order = sorted(replaced, key=lambda name: (0 if name.casefold() == "appupgrade" else
                                               1 if name.casefold() == "install_gcs_v1" else 2, name))
         root_started = True
         if needs_backup:
@@ -767,10 +809,16 @@ def copy_verified_package_to_sd(package: Path, target: SDWriteTarget, *, progres
             if _sd_hash(backup/name) != old[name]:
                 raise ValueError(f"이전 파일 보존 검증 실패: {name}")
 
-        names = sorted(source, key=lambda name: (2 if name.casefold() == "appupgrade" else
+        names = sorted(staged, key=lambda name: (2 if name.casefold() == "appupgrade" else
                                                  1 if name.casefold() == "install_gcs_v1" else 0, name))
         for index, name in enumerate(names, 1):
             progress(65 + 30 * index // len(names), f"SD 패키지 반영: {name}")
+            # Recheck every retained payload before arming active AppUpgrade.
+            # On failure, rollback leaves retained payloads untouched.
+            if name.casefold() == "appupgrade":
+                for keep, digest in reused.items():
+                    if _sd_hash(target.root/keep) != digest:
+                        raise ValueError(f"재사용 파일이 변경되었습니다: {keep}")
             _sd_move(stage/name, target.root/name, target)
             published.append(name)
             if _sd_hash(target.root/name) != source[name]:
@@ -790,6 +838,14 @@ def copy_verified_package_to_sd(package: Path, target: SDWriteTarget, *, progres
         # when every earlier restoration was successful. Never write to a new card.
         if root_started:
             rollback_ok = True
+            # A retained payload may have changed while the card was being
+            # written. Never rearm either old trigger on unverified data.
+            for name, digest in reused.items():
+                try:
+                    if _sd_hash(target.root/name) != digest:
+                        rollback_ok = False
+                except Exception:
+                    rollback_ok = False
             for name in reversed(published):
                 try:
                     _sd_move(target.root/name, stage/name, target)

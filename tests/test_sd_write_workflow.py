@@ -99,6 +99,85 @@ class SDWriterTests(unittest.TestCase):
         self.assertTrue((result.backup / "INSTALL_GCS_V1.done").exists())
         self.assertFalse((self.root / "AppUpgrade.installed").exists())
 
+    def historical_fixture(self):
+        # Build a prior, self-consistent fixture with a distinct installer and
+        # entry but all unchanged payloads, just like v27.1.2 -> v27.1.6.
+        self.map_card()
+        self.copy()
+        prior = self.root / "install_gcs_v1.sh"
+        app = b"trusted earlier AppUpgrade"
+        prior_text = prior.read_text() + "\n# historical version\n"
+        prior_text = re.sub(r'^MD5_APPUPGRADE_SH="[0-9a-f]{32}"$',
+                            'MD5_APPUPGRADE_SH="' + hashlib.md5(app).hexdigest() + '"',
+                            prior_text, flags=re.M)
+        prior.write_bytes(prior_text.encode())
+        (self.root / "AppUpgrade").write_bytes(app)
+        (self.root / "AppUpgrade").rename(self.root / "AppUpgrade.installed")
+        (self.root / "INSTALL_GCS_V1").rename(self.root / "INSTALL_GCS_V1.done")
+        normalized = re.sub(rb'^([A-Z0-9_]+)="([0-9a-f]{32})"$',
+                            lambda m: m[1]+b'="<PIN>"' if m[1].decode() in w._SD_DYNAMIC_PINS else m[0],
+                            prior.read_bytes(), flags=re.M)
+        companion = {"AppUpgrade": hashlib.sha256(app).hexdigest()}
+        for n in ("boot_hook_v1.sh", "post_boot_v1.sh", "recovery_guard_v1.sh"):
+            companion[n] = hashlib.sha256((self.root/n).read_bytes()).hexdigest()
+        return {hashlib.sha256(normalized).hexdigest(): companion}
+
+    def test_prior_release_and_small_space_reuse_only_changed_files(self):
+        pins = self.historical_fixture()
+        copied = []
+        real = w._sd_copy_checked
+        def track(source, *args):
+            copied.append(source.name)
+            return real(source, *args)
+        need = sum((self.package/n).stat().st_size for n in ("AppUpgrade", "INSTALL_GCS_V1", "install_gcs_v1.sh"))
+        with patch.object(w, "_SD_PRIOR_TEMPLATES", pins), \
+                patch.object(w, "_SD_SPACE_MARGIN", 0), \
+                patch.object(w.shutil, "disk_usage", return_value=shutil._ntuple_diskusage(need, 0, need)), \
+                patch.object(w, "_sd_copy_checked", side_effect=track):
+            result = self.copy()
+        self.assertEqual(set(copied), {"AppUpgrade", "INSTALL_GCS_V1", "install_gcs_v1.sh"})
+        self.assertEqual((result.backup/"AppUpgrade.installed").read_bytes(), b"trusted earlier AppUpgrade")
+        self.assertEqual((self.root/"AppUpgrade.stock.bak").read_bytes(), self.stock)
+        self.assertEqual((self.root/"MAP"/"stock").read_bytes(), b"map")
+
+    def test_prior_not_accepted_as_new_pc_package(self):
+        pins = self.historical_fixture()
+        with patch.object(w, "_SD_PRIOR_TEMPLATES", pins):
+            with self.assertRaisesRegex(ValueError, "PC"):
+                w._sd_package_hashes(self.root)
+            self.assertIn("AppUpgrade.installed", w._sd_package_hashes(self.root, prior=True))
+
+    def test_prior_wrong_companion_even_with_matching_md5_rejected(self):
+        pins = self.historical_fixture()
+        # A mismatched companion that passes the SD's self-supplied MD5
+        # still fails the pinned release's SHA-256.
+        app = self.root/"AppUpgrade.installed"
+        app.write_bytes(b"foreign entry")
+        prior = self.root/"install_gcs_v1.sh"
+        prior.write_bytes(re.sub(rb'^MD5_APPUPGRADE_SH="[0-9a-f]{32}"$',
+                                 b'MD5_APPUPGRADE_SH="'+hashlib.md5(app.read_bytes()).hexdigest().encode()+b'"',
+                                 prior.read_bytes(), flags=re.M))
+        with patch.object(w, "_SD_PRIOR_TEMPLATES", pins):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                self.copy()
+        self.assertFalse((self.root/"AppUpgrade").exists())
+
+    def test_reused_file_mutation_before_entry_publish_keeps_triggers_disarmed(self):
+        pins = self.historical_fixture()
+        real = w._sd_move
+        def mutation(source, destination, target):
+            result = real(source,destination,target)
+            if source.parent.name.startswith(".dh_gcs_stage_") and destination.name == "INSTALL_GCS_V1":
+                (self.root/"g80_overlay.tar").write_bytes(b"changed during publication")
+            return result
+        with patch.object(w, "_SD_PRIOR_TEMPLATES", pins), patch.object(w, "_sd_move", side_effect=mutation):
+            with self.assertRaises(w.SDWriteError):
+                self.copy()
+        self.assertFalse((self.root/"AppUpgrade").exists())
+        self.assertFalse((self.root/"INSTALL_GCS_V1").exists())
+        self.assertFalse((self.root/"AppUpgrade.installed").exists())
+        self.assertTrue(list(self.root.glob(".dh_gcs_backup_*")))
+
     def test_reject_superfloppy_gpt_and_wrong_partition_type(self):
         for bad in ((0, 0, 12), (1, 4194304, 12), (0, 4194304, 4)):
             with self.subTest(partition=bad), patch.object(w, "_sd_partition_metadata", return_value=bad):
