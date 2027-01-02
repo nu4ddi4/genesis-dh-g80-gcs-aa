@@ -266,7 +266,7 @@ static int check_log_invariants(void) {
     int cantp_count = 0;
 
     while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, "BRIDGE_V49_LOADED")) saw_banner = 1;
+        if (strstr(line, "BRIDGE_V50_LOADED")) saw_banner = 1;
         if (strstr(line, "CANTP_WORKER_STARTED")) saw_worker = 1;
         if (strstr(line, "TX_VERSION_REQ 1.6 active=1 chan=0")) saw_ver16 = 1;
         if (strstr(line, "SUPPRESSED_UNEXPECTED_MSG chan=7")) saw_supp = 1;
@@ -1064,6 +1064,6 @@ int main(void) {
     }
 
     if (check_log_invariants() != 0) return 1;
-    printf("BRIDGE_V49_UNIT_TEST_PASS\n");
+    printf("BRIDGE_V50_UNIT_TEST_PASS\n");
     return 0;
 }

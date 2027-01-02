@@ -1,5 +1,7 @@
 # 아키텍처 (Architecture)
 
+> v1.2.3 기준의 역사적 구조입니다. 복구 개발판에서는 독립 관리자 및 스테이징·롤백을 추가합니다. 현재 개발 목표는 [RECOVERY_GOAL](RECOVERY_GOAL.md)을 참조하세요.
+
 이 문서는 **Genesis DH (DIS 2.0)** 환경에서 순정 파티션을 손상시키지 않고 **2018 G80 GCS UI**, **Android Auto**, **HUD/클러스터 TBT**, **클러스터 iPod 미디어**를 영구 구동하는 구조를 설명합니다.
 
 ## 1. 격리 오버레이 & 가역적 1줄 부팅 훅
@@ -19,9 +21,9 @@
               │      /usr_data/dh_gcs_v1/qt4_imports  -> /usr/lib/qt4/imports
               │      /usr_data/dh_gcs_v1/g80_src/etc/{version.txt,asound.conf,nsswitch.conf,.lge.upgrade.xml}
               │      /usr_data/dh_gcs_v1/g80_src/etc/xorg.conf.gcs (FreezeFB=0) -> xorg.conf
-              │      /usr_data/dh_gcs_v1/AppNavi.wrap -> /navi/Bin/AppNavi
-              └── 6. 비동기 post_boot.sh 실행 (mdnsd, AppNavi 바인드 재시도, ALSA keepalive,
-                     renice -5 균등 우선순위, +35s 헬스체크 & Watchdog 리셋, 선택적 GCS_DIAG)
+              │      (AppSettings QML에 aa_vol.conf 저장값 주입)
+              └── 6. 비동기 post_boot.sh 실행 (mdnsd, ALSA softvol 워밍업 & 실시간 볼륨 동기화,
+                     ALSA keepalive, renice -5 균등 우선순위, +35s 헬스체크 & Watchdog 리셋, 선택적 GCS_DIAG)
 ```
 
 - 순정 `/app`, `/usr`, `/lib`, `/boot`, BIOS, MICOM, I-BOX, SD 카드 내 순정 `BIN/APPNAVI`는 **절대 덮어쓰지 않습니다**.
@@ -60,9 +62,9 @@
 
 | 파일 | 역할 요약 |
 | :--- | :--- |
-| `UIStateManagerDaemon_v28` | `DH18MY`(`BDVer=5`) 강제, CarPlay/AA 활성화, CPU/WDT 및 오디오/클러스터 라우팅 |
+| `UIStateManagerDaemon_v30` | `DH18MY`(`BDVer=5`) 강제, CarPlay/AA 활성화, CPU/WDT, 오디오/클러스터 라우팅, `CheckUpgradeVersion` 우회(부팅 자동 업데이트 팝업 차단 `0x080f6cde`/`0x0817ad71`), `/app/bin/AppNavi` 리다이렉트 |
 | `AppProjection_v28` | 폰 프로젝션 실행, 미디어 자동재생/OSD/오디오 포커스 안정화 |
-| `APPNAVI_v24` | 순정 내비게이션 호환성, 프레임 페이싱, HUD/클러스터 공존 |
+| `APPNAVI_v25` | 순정 내비게이션 호환성, 프레임 페이싱, HUD/클러스터 공존, `DH18MY` 고속도로 안전구간 자동감속(SCC) 트리거 복구 (`0x080ce14c`) |
 | `dhavn_wm_v18` | GCS 상태바/OSD (`hw_type=5`), DH 드라이브 모드 팝업 복원 + G80 텍스트 색 |
 | `AppSettings_v11` | 사운드 프리즈 수정 + `DH18MY` GCS 설정 UI |
 | `AppHomeMenu_v11` | CarPlay/AA 홈 메뉴 + `DH18MY` GCS UI |
@@ -72,8 +74,8 @@
 | `liblinux-head-unit_v21.so` | AA 헤드유닛 오디오/미디어/포커스/연결 해제 안정화 |
 | `libAAPMediaFramework_v21.so` | AA 미디어 프레임워크 자동재생/일시정지/알림 수정 |
 | `libiPodController_v6.so` | iPod 컨트롤러 호환성 수정 |
-| `librpmclient_v17.so` | 교차 프로세스 볼륨 라벨/믹서 상태 중재 (`/tmp/.dh_pm`, `.dh_m0`, `.dh_m1`) |
-| `asound_v26.conf` | `main_mixer`/`tts_mixer` `ipc_perm 0666`, `softvol2` → `plug` 변환 |
+| `librpmclient_v18.so` | 교차 프로세스 볼륨 라벨/믹서 상태 중재 (`/tmp/.dh_pm`, `.dh_m0`, `.dh_m1`) 및 내비 안내 효과음 모드(`0x70`/`0x71`) 패스스루 |
+| `asound_v27.conf` | `main_mixer`/`tts_mixer` `ipc_perm 0666`, AA/CarPlay ALSA `softvol` (`AA_Media`/`CP_Media` -21..0 dB, `AA_Guidance`/`CP_Navi`/`CP_Voice`/`CP_Phone` -4..+14 dB, 0..45단계) + `boot_hook_v1.sh` QML 표시값 유지 + `post_boot_v1.sh` 실시간 `amixer` 동기화 |
 | `g80_18_upgrade.xml` | 공식 2018 G80 `.lge.upgrade.xml` (무수정 복사) |
 
 ## 4. 무결성 및 결정론적 빌드

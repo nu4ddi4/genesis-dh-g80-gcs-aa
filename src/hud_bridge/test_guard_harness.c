@@ -26,6 +26,8 @@ extern void _ZN13AppEngineBase16NotifyUISHCommonER5Event(void *this_ptr, void *e
 extern int mock_get_real_notify_calls(void);
 extern int mock_get_last_notify_id(void);
 extern int mock_get_last_notify_cmd(void);
+extern unsigned char _ZN7iEngine20mnCheckEngineVersionEiPt(void *self, int api_ver, unsigned short *ver);
+extern int mock_get_eng_check_calls(void);
 
 extern int mock_read_can_pipe(void *buf, unsigned int len);
 extern int dbus_connection_send(void *conn, void *msg, u32 *serial);
@@ -262,6 +264,50 @@ int main(void) {
     printf("PASS: CANTPSendMsg(block) passed when inactive\n");
 
     close(can_fd);
-    printf("GUARD_V48_UNIT_TEST_PASS\n");
+
+    /* Case D: iEngine::mnCheckEngineVersion UTF-16LE handshake bridge */
+    {
+        unsigned short g80_ver[] = {
+            'H','2','0','2','6','0','7','2','7','_','b','b','1','f','d','d','8',0
+        };
+        unsigned short dh_ver[] = {
+            'H','2','0','2','5','0','2','1','4','_','8','7','6','1','b','6','a',0
+        };
+        int ec0 = mock_get_eng_check_calls();
+        unsigned char r1 = _ZN7iEngine20mnCheckEngineVersionEiPt(NULL, 1, g80_ver);
+        if (r1 != 1 || mock_get_eng_check_calls() != ec0 + 1) {
+            printf("FAIL: Case D1 mismatched engine key did not bridge (r=%u calls=%d)\n",
+                   (unsigned)r1, mock_get_eng_check_calls() - ec0);
+            return 1;
+        }
+        unsigned char r2 = _ZN7iEngine20mnCheckEngineVersionEiPt(NULL, 1, dh_ver);
+        if (r2 != 1 || mock_get_eng_check_calls() != ec0 + 2) {
+            printf("FAIL: Case D2 matching engine key failed (r=%u)\n", (unsigned)r2);
+            return 1;
+        }
+        unsigned char r3 = _ZN7iEngine20mnCheckEngineVersionEiPt(NULL, 2, g80_ver);
+        if (r3 != 0 || mock_get_eng_check_calls() != ec0 + 3) {
+            printf("FAIL: Case D3 invalid api_ver=2 did not return 0 (r=%u)\n", (unsigned)r3);
+            return 1;
+        }
+        FILE *lf = fopen("/tmp/navi_tbt_guard.log", "r");
+        int saw_bridge = 0;
+        char lbuf[256];
+        if (lf) {
+            while (fgets(lbuf, sizeof(lbuf), lf)) {
+                if (strstr(lbuf, "GUARD_ENGINE_VER_BRIDGE app=H20260727_bb1fdd8 lib=H20250214_8761b6a api=1")) {
+                    saw_bridge = 1;
+                }
+            }
+            fclose(lf);
+        }
+        if (!saw_bridge) {
+            printf("FAIL: Case D GUARD_ENGINE_VER_BRIDGE log line not found!\n");
+            return 1;
+        }
+        printf("PASS: Case D iEngine::mnCheckEngineVersion bridged G80->DH key & rejected api_ver=2\n");
+    }
+
+    printf("GUARD_V49_UNIT_TEST_PASS\n");
     return 0;
 }

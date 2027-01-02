@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "source_path": "/etc/asound.conf",
-  "output_name": "asound_v26.conf",
+  "output_name": "asound_v27.conf",
   "stock_size": 3624,
   "stock_md5": "c8d37a3ce9a75aa3cc9e230825e8cab7",
-  "patched_size": 3292,
-  "patched_md5": "1e3ca2e73d31e4b52d2ad242e5e5ec03",
-  "patched_sha256": "c51da233368b15ff0e7c62e99499a609bdf17600417fc63f3d0255cc107cecc2",
+  "patched_size": 4464,
+  "patched_md5": "ce18a5e061447588917aeaf47051ee42",
+  "patched_sha256": "cbc667391c50398d3a086c6a97328a51af4d3450968d855168f5d444c9c496c6",
   "replacements": [
     {
       "description": "Allow cross-UID dmix IPC on main_mixer (hw:0,1)",
@@ -19,44 +19,44 @@
       "new": "pcm.tts_mixer {\n    type dmix\n    ipc_key 10248\n    ipc_perm 0666\n"
     },
     {
-      "description": "Bypass softvol2 on main_cp -> plug",
+      "description": "Replace softvol2 on main_cp with CP_Media softvol (-21..0 dB, 0..45)",
       "old": "pcm.main_cp {\n\ttype            softvol2\n\tslave.pcm       \"main_mixer\"\n\tcontrol.name    \"main_cp\"\n}",
-      "new": "pcm.main_cp {\n\ttype            plug\n\tslave.pcm       \"main_mixer\"\n}"
+      "new": "pcm.main_cp_sv {\n\ttype            softvol\n\tslave.pcm       \"main_mixer\"\n\tcontrol {\n\t\tname        \"CP_Media\"\n\t\tcard        0\n\t}\n\tmin_dB          -21.0\n\tmax_dB          0.0\n\tresolution      46\n}\n\npcm.main_cp {\n\ttype            plug\n\tslave.pcm       \"main_cp_sv\"\n}"
     },
     {
-      "description": "Bypass softvol2 on main_aa -> plug",
+      "description": "Replace softvol2 on main_aa with AA_Media softvol (-21..0 dB, 0..45)",
       "old": "pcm.main_aa {\n\ttype            softvol2\n\tslave.pcm       \"main_mixer\"\n\tcontrol.name    \"main_aa\"\n}",
-      "new": "pcm.main_aa {\n\ttype            plug\n\tslave.pcm       \"main_mixer\"\n}"
+      "new": "pcm.main_aa_sv {\n\ttype            softvol\n\tslave.pcm       \"main_mixer\"\n\tcontrol {\n\t\tname        \"AA_Media\"\n\t\tcard        0\n\t}\n\tmin_dB          -21.0\n\tmax_dB          0.0\n\tresolution      46\n}\n\npcm.main_aa {\n\ttype            plug\n\tslave.pcm       \"main_aa_sv\"\n}"
     },
     {
-      "description": "Bypass softvol2 on cp_chan1 -> plug",
+      "description": "Replace softvol2 on cp_chan1 with CP_Navi/CP_Voice/CP_Phone softvol defs (-4..+14 dB, 0..45)",
       "old": "pcm.cp_chan1 {\n\ttype            softvol2\n\tslave.pcm       \"tts_mixer\"\n\tcontrol.name    \"cp_chan1\"\n\tcontrol.card    0\n}",
-      "new": "pcm.cp_chan1 {\n\ttype            plug\n\tslave.pcm       \"tts_mixer\"\n}"
+      "new": "pcm.cp_navi_sv {\n\ttype            softvol\n\tslave.pcm       \"tts_mixer\"\n\tcontrol {\n\t\tname        \"CP_Navi\"\n\t\tcard        0\n\t}\n\tmin_dB          -4.0\n\tmax_dB          14.0\n\tresolution      46\n}\n\npcm.cp_voice_sv {\n\ttype            softvol\n\tslave.pcm       \"tts_mixer\"\n\tcontrol {\n\t\tname        \"CP_Voice\"\n\t\tcard        0\n\t}\n\tmin_dB          -4.0\n\tmax_dB          14.0\n\tresolution      46\n}\n\npcm.cp_phone_sv {\n\ttype            softvol\n\tslave.pcm       \"tts_mixer\"\n\tcontrol {\n\t\tname        \"CP_Phone\"\n\t\tcard        0\n\t}\n\tmin_dB          -4.0\n\tmax_dB          14.0\n\tresolution      46\n}\n\npcm.cp_chan1 {\n\ttype            plug\n\tslave.pcm       \"cp_navi_sv\"\n}"
     },
     {
-      "description": "Bypass softvol2 on cp_chan2 -> plug",
+      "description": "Route cp_chan2 through cp_voice_sv softvol",
       "old": "pcm.cp_chan2 {\n\ttype            softvol2\n\tslave.pcm       \"tts_mixer\"\n\tcontrol.name    \"cp_chan2\"\n\tcontrol.card    0\n}",
-      "new": "pcm.cp_chan2 {\n\ttype            plug\n\tslave.pcm       \"tts_mixer\"\n}"
+      "new": "pcm.cp_chan2 {\n\ttype            plug\n\tslave.pcm       \"cp_voice_sv\"\n}"
     },
     {
-      "description": "Bypass softvol2 on cp_chan3 -> plug",
+      "description": "Route cp_chan3 through cp_phone_sv softvol",
       "old": "pcm.cp_chan3 {\n\ttype            softvol2\n\tslave.pcm       \"tts_mixer\"\n\tcontrol.name    \"cp_chan3\"\n\tcontrol.card    0\n}",
-      "new": "pcm.cp_chan3 {\n\ttype            plug\n\tslave.pcm       \"tts_mixer\"\n}"
+      "new": "pcm.cp_chan3 {\n\ttype            plug\n\tslave.pcm       \"cp_phone_sv\"\n}"
     },
     {
-      "description": "Bypass softvol2 on aa_chan1 -> plug",
+      "description": "Replace softvol2 on aa_chan1 with AA_Guidance softvol (-4..+14 dB, 0..45)",
       "old": "pcm.aa_chan1 {\n\ttype            softvol2\n\tslave.pcm       \"tts_mixer\"\n\tcontrol.name    \"aa_chan1\"\n\tcontrol.card    0\n}",
-      "new": "pcm.aa_chan1 {\n\ttype            plug\n\tslave.pcm       \"tts_mixer\"\n}"
+      "new": "pcm.aa_guid_sv {\n\ttype            softvol\n\tslave.pcm       \"tts_mixer\"\n\tcontrol {\n\t\tname        \"AA_Guidance\"\n\t\tcard        0\n\t}\n\tmin_dB          -4.0\n\tmax_dB          14.0\n\tresolution      46\n}\n\npcm.aa_chan1 {\n\ttype            plug\n\tslave.pcm       \"aa_guid_sv\"\n}"
     },
     {
-      "description": "Bypass softvol2 on aa_chan2 -> plug",
+      "description": "Route aa_chan2 through aa_guid_sv softvol",
       "old": "pcm.aa_chan2 {\n\ttype            softvol2\n\tslave.pcm       \"tts_mixer\"\n\tcontrol.name    \"aa_chan2\"\n\tcontrol.card    0\n}",
-      "new": "pcm.aa_chan2 {\n\ttype            plug\n\tslave.pcm       \"tts_mixer\"\n}"
+      "new": "pcm.aa_chan2 {\n\ttype            plug\n\tslave.pcm       \"aa_guid_sv\"\n}"
     },
     {
-      "description": "Bypass softvol2 on aa_chan3 -> plug",
+      "description": "Route aa_chan3 through aa_guid_sv softvol",
       "old": "pcm.aa_chan3 {\n\ttype            softvol2\n\tslave.pcm       \"tts_mixer\"\n\tcontrol.name    \"aa_chan3\"\n\tcontrol.card    0\n}",
-      "new": "pcm.aa_chan3 {\n\ttype            plug\n\tslave.pcm       \"tts_mixer\"\n}"
+      "new": "pcm.aa_chan3 {\n\ttype            plug\n\tslave.pcm       \"aa_guid_sv\"\n}"
     }
   ]
 }

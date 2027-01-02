@@ -140,7 +140,7 @@ def apply_asound_rules(raw: bytes, rules: dict) -> bytes:
         txt = txt.replace(r["old"], r["new"], 1)
     res = txt.encode("utf-8")
     if md5_bytes(res) != rules["patched_md5"] or sha256_bytes(res) != rules["patched_sha256"]:
-        raise RuntimeError(f"asound_v26.conf hash mismatch (got {md5_bytes(res)})")
+        raise RuntimeError(f"{rules['output_name']} hash mismatch (got {md5_bytes(res)})")
     return res
 
 
@@ -303,27 +303,27 @@ def render_install_scripts(
     log: Callable[[str], None],
 ) -> None:
     inst_dir = root / "installer"
-    for name in ("AppUpgrade", "boot_hook_v1.sh", "post_boot_v1.sh"):
+    for name in ("AppUpgrade", "boot_hook_v1.sh", "post_boot_v1.sh", "recovery_guard_v1.sh"):
         raw = (inst_dir / name).read_bytes().replace(b"\r\n", b"\n")
         dst = out_dir / name
         dst.write_bytes(raw)
         if os.name != "nt":
             dst.chmod(0o755)
 
-    # Hash the exact rendered hook scripts written to the SD card and inject those
-    # MD5s into install_gcs_v1.sh so the installer verifies them before use.
+    inst_txt = (inst_dir / "install_gcs_v1.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+    # boot_hook_v1.sh / post_boot_v1.sh are rendered above, so hash the exact bytes
+    # written to the SD card package and inject those MD5s into install_gcs_v1.sh.
     boot_hook_md5 = md5_file(out_dir / "boot_hook_v1.sh")
     post_boot_md5 = md5_file(out_dir / "post_boot_v1.sh")
-
-    inst_txt = (inst_dir / "install_gcs_v1.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
     replacements = {
+        "MD5_BOOT_HOOK_SH": boot_hook_md5,
+        "MD5_POST_BOOT_SH": post_boot_md5,
+        "MD5_RECOVERY_GUARD_SH": md5_file(out_dir / "recovery_guard_v1.sh"),
         "MD5_G80_OVERLAY_TAR": md5_map["g80_overlay.tar"],
         "MD5_G80_PATCH_V3_TAR": md5_map["g80_patch_v3.tar"],
         "MD5_G80_MANUAL_TAR": md5_map["g80_manual_v16.tar"],
         "MD5_AA_HUD_BRIDGE_SO": md5_map["libaa_hud_bridge.so"],
         "MD5_NAVI_TBT_GUARD_SO": md5_map["libnavi_tbt_guard.so"],
-        "MD5_BOOT_HOOK_SH": boot_hook_md5,
-        "MD5_POST_BOOT_SH": post_boot_md5,
     }
     for var, val in replacements.items():
         pat = re.compile(rf'^{var}="[0-9a-f]{{32}}"$', re.MULTILINE)
@@ -344,17 +344,19 @@ def render_install_scripts(
         else "Current AA DPI setting: Patch default (190; OEM stock is 240)\n"
     )
     (out_dir / "HOW_TO_INSTALL.txt").write_text(
-        "Genesis DH (DIS 2.0) -> G80 2018 GCS + Android Auto (v1.2.2)\n"
+        "Genesis DH (DIS 2.0) -> G80 2018 GCS + Android Auto (v1.2.3)\n"
         "=============================================================\n"
         + dpi_note
         + "\n"
         "1. Copy ALL files in this folder to the root of your Genesis DH SD card.\n"
-        "   (Keep your existing map data & stock BIN/APPNAVI intact!)\n"
-        "   * If upgrading from v1.0/v1.1, also place an empty file named\n"
+        "   (Keep your existing map data & stock BIN/APPNAVI/LIB intact!)\n"
+        "   * All Genesis DH map versions are supported automatically.\n"
+        "   * If upgrading from v1.0-v1.2.2, place an empty file named\n"
         "     DISABLE_GCS on the SD card root and reboot once first.\n"
+        "     (Recovery development build: always stage from stock.)\n"
         "2. Insert the SD card and press:\n"
         "   [Settings -> General -> SW Info/Update -> Update]\n"
-        "3. Wait for installation and automatic reboot into G80 2018 GCS + AA.\n"
+        "3. Wait for verified staging; restart manually while parked. Remove DISABLE_GCS only after checking the result.\n"
         "\n"
         "Change Android Auto DPI anytime (no reinstall needed):\n"
         "  Edit AA_DPI.txt on SD card root to a number between 100 and 260\n"
@@ -362,7 +364,7 @@ def render_install_scripts(
         "\n"
         "Emergency recovery (empty file on SD card root):\n"
         "  - DISABLE_GCS   : Temporarily boot pure stock DH\n"
-        "  - UNINSTALL_GCS : 1-Click complete factory uninstall\n"
+        "  - UNINSTALL_GCS : Restore factory startup; keep recovery evidence\n"
         "  - GCS_DIAG      : Save cold-boot diagnostic snapshot to proj_logs/\n",
         encoding="utf-8",
         newline="\n",
@@ -375,7 +377,7 @@ def render_install_scripts(
     elif dpi_path.exists():
         dpi_path.unlink()
 
-    for name in ("AppUpgrade", "install_gcs_v1.sh", "boot_hook_v1.sh", "post_boot_v1.sh"):
+    for name in ("AppUpgrade", "install_gcs_v1.sh", "boot_hook_v1.sh", "post_boot_v1.sh", "recovery_guard_v1.sh"):
         p = out_dir / name
         raw = p.read_bytes()
         if b"\r" in raw or raw.startswith(b"\xef\xbb\xbf"):
@@ -384,10 +386,10 @@ def render_install_scripts(
             rc = subprocess.run(["dash", "-n", str(p)], capture_output=True, text=True)
             if rc.returncode != 0:
                 raise RuntimeError(f"dash -n failed on {p}: {rc.stderr}")
-    log("  OK All 4 installer scripts verified (LF, no BOM)")
+    log("  OK All 5 installer scripts verified (LF, no BOM)")
 
 
-def self_verify_payloads(out_dir: Path, log: Callable[[str], None]) -> None:
+def self_verify_20_payloads(out_dir: Path, log: Callable[[str], None]) -> None:
     text = (out_dir / "install_gcs_v1.sh").read_text(encoding="utf-8")
     vars_map = {
         m.group(1): m.group(2)
@@ -400,23 +402,23 @@ def self_verify_payloads(out_dir: Path, log: Callable[[str], None]) -> None:
         if want.startswith("$"):
             want = vars_map[want[1:]]
         checks.append((fname, want))
-    if len(checks) != 22:
-        raise RuntimeError(f"Expected 22 verify_md5 entries, found {len(checks)}")
+    if len(checks) != 23:
+        raise RuntimeError(f"Expected 23 verify_md5 entries, found {len(checks)}")
 
     bad = 0
     for idx, (fname, want) in enumerate(checks, 1):
         p = out_dir / fname
         if not p.is_file():
-            log(f"  [{idx:2d}/22] MISSING {fname}")
+            log(f"  [{idx:2d}/23] MISSING {fname}")
             bad += 1
             continue
         got = md5_file(p)
         ok = got == want
         if not ok:
             bad += 1
-        log(f"  [{idx:2d}/22] {'PASS' if ok else 'FAIL'} {fname:32s} {got}")
+        log(f"  [{idx:2d}/23] {'PASS' if ok else 'FAIL'} {fname:32s} {got}")
     if bad != 0:
-        raise RuntimeError(f"Payload verification failed: {bad}/22 mismatches")
+        raise RuntimeError(f"Payload verification failed: {bad}/23 mismatches")
 
 
 def run_build(
@@ -534,9 +536,9 @@ def run_build(
         "libaa_hud_bridge.so": hud_md5,
         "libnavi_tbt_guard.so": guard_md5,
     }
-    report(92, "[6/6] Rendering installer scripts & verifying all 22 payload MD5s...")
+    report(92, "[6/6] Rendering installer scripts & verifying all 23 payload MD5s...")
     render_install_scripts(root, out_dir, md5_map, aa_dpi, lambda m: report(94, m))
-    self_verify_payloads(out_dir, lambda m: report(98, m))
+    self_verify_20_payloads(out_dir, lambda m: report(98, m))
     report(100, f"SUCCESS! Ready to copy all files in '{out_dir}' to your DH SD card root.")
 
 

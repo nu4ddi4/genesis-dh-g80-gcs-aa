@@ -1,5 +1,5 @@
 /*
- * navi_tbt_guard.c - RAM-only LD_PRELOAD TBT Conflict Guard for AppNavi (v48)
+ * navi_tbt_guard.c - RAM-only LD_PRELOAD TBT Conflict Guard for AppNavi (v49)
  *
  * Pure -nostdlib i386 shared library loaded into AppNavi via /tmp/AppNavi.wrap.
  * External dynamic symbols: ONLY dlsym@GLIBC_2.0 & dlopen@GLIBC_2.1 (libdl.so.2).
@@ -30,9 +30,10 @@
  *        noise/overhead in forked helper shells (/bin/sh, busybox, etc.).
  */
 
-typedef unsigned char u8;
-typedef unsigned int  u32;
-typedef int           i32;
+typedef unsigned char  u8;
+typedef unsigned short u16;
+typedef unsigned int   u32;
+typedef int            i32;
 
 extern void *dlsym(void *handle, const char *symbol);
 extern void *dlopen(const char *filename, int flag);
@@ -46,9 +47,11 @@ extern void *dlopen(const char *filename, int flag);
 #define __NR_write         4
 #define __NR_open          5
 #define __NR_close         6
+#define __NR_lseek         19
 #define __NR_getpid        20
 #define __NR_gettimeofday  78
 #define __NR_readlink      85
+#define __NR_ftruncate     93
 
 #define O_RDONLY           0
 #define O_WRONLY           01
@@ -59,6 +62,10 @@ extern void *dlopen(const char *filename, int flag);
 #define PF_CAN             29
 
 #define LOG_PATH           "/tmp/navi_tbt_guard.log"
+/* /tmp is tmpfs: cap the guard log so long AA drives cannot eat RAM */
+#define LOG_MAX_BYTES      524288   /* 512 KiB */
+#define SEEK_SET_C         0
+#define SEEK_END_C         2
 #define FLAG_PATH          "/tmp/aa_nav_active"
 #define COMPASS_PATH       "/tmp/oem_compass"
 #define SEARCH_PATH        "/tmp/oem_searching"
@@ -145,6 +152,27 @@ static char *put_str(char *p, const char *s) {
     return p;
 }
 
+static i32 u16_eq(const u16 *a, const u16 *b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
+    }
+    return (*a == *b) ? 1 : 0;
+}
+
+static char *put_u16_ascii(char *p, const u16 *s, u32 max_chars) {
+    if (!s) return put_str(p, "(null)");
+    u32 i;
+    for (i = 0; i < max_chars && s[i] != 0U; i++) {
+        u16 ch = s[i];
+        *p++ = (ch >= 0x20U && ch <= 0x7EU) ? (char)ch : '?';
+    }
+    return p;
+}
+
 static char *put_char(char *p, char c) {
     *p++ = c;
     return p;
@@ -208,12 +236,23 @@ static char *put_ts(char *p) {
     return p;
 }
 
-/* Raw-syscall logger (never calls libc write() -> zero recursion) */
+/* Raw-syscall logger (never calls libc write() -> zero recursion).
+ * The log lives on /tmp (tmpfs). Once it would grow past LOG_MAX_BYTES it is
+ * truncated back to 0 and re-used, so a long drive with AA active cannot
+ * consume unbounded RAM. Raw lseek/ftruncate syscalls only - no libc. */
 static void log_line(const char *buf, i32 len) {
-    if (len <= 0) return;
-    i32 fd = sys3(__NR_open, (i32)LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (len <= 0 || len > LOG_MAX_BYTES) return;
+    i32 fd = sys3(__NR_open, (i32)LOG_PATH, O_WRONLY | O_CREAT, 0666);
     if (fd < 0) return;
+    i32 end = sys3(__NR_lseek, fd, 0, SEEK_END_C);
+    if (end < 0) goto close_log;
+    if (end > LOG_MAX_BYTES - len) {
+        if (sys2(__NR_ftruncate, fd, 0) < 0) goto close_log;
+        /* ftruncate does not reset the open file offset. */
+        if (sys3(__NR_lseek, fd, 0, SEEK_SET_C) < 0) goto close_log;
+    }
     sys3(__NR_write, fd, (i32)buf, len);
+close_log:
     sys1(__NR_close, fd);
 }
 
@@ -280,6 +319,8 @@ typedef void        (*fn_dbus_iter_rec_t)(void *, void *);
 typedef void        (*fn_dbus_iter_getfix_t)(void *, void *, i32 *);
 typedef void        (*fn_notify_uish_t)(void *, void *);
 typedef i32         (*fn_ev_get_int_t)(void *);
+typedef u8          (*fn_check_eng_ver_t)(void *, i32, u16 *);
+typedef u16        *(*fn_get_eng_ver_t)(void *);
 
 static fn_readlink_t         g_real_readlink          = 0;
 static fn_socket_t           g_real_socket            = 0;
@@ -306,6 +347,11 @@ static fn_notify_uish_t     g_real_notify_uish  = 0;
 static fn_ev_get_int_t      g_ev_get_id         = 0;
 static fn_ev_get_int_t      g_ev_get_cmd        = 0;
 static i32                  g_uish_resolved     = 0;
+
+static fn_check_eng_ver_t   g_real_check_eng_ver = 0;
+static fn_get_eng_ver_t     g_get_eng_ver        = 0;
+static i32                  g_eng_ver_resolved   = 0;
+static volatile i32         g_eng_ver_logged     = 0;
 
 static volatile i32         g_appnavi_v24_verified = 0;
 
@@ -486,7 +532,7 @@ static void navi_tbt_guard_init(void) {
         char buf[160];
         char *p = put_ts(buf);
         i32 pid = sys0(__NR_getpid);
-        p = put_str(p, "NAVI_GUARD_V48_LOADED pid=");
+        p = put_str(p, "NAVI_GUARD_V49_LOADED pid=");
         p = put_i32(p, pid);
         p = put_str(p, " v24_verified=");
         p = put_i32(p, g_appnavi_v24_verified);
@@ -642,4 +688,43 @@ void *dbus_connection_send_with_reply_and_block(void *conn, void *msg, i32 timeo
     }
     if (g_real_dbus_send_block) return g_real_dbus_send_block(conn, msg, timeout_ms, error);
     return 0;
+}
+
+/* 7. Engine handshake version bridge: allow G80 2018 APPNAVI_v24 to initialize any
+ *    ABI-compatible DH/G80 LIBIENGINE1.so (fixes SIGSEGV at 0x080f1f00 when vc == NULL). */
+static void resolve_eng_ver_syms(void) {
+    if (g_eng_ver_resolved) return;
+    g_eng_ver_resolved = 1;
+    g_real_check_eng_ver = (fn_check_eng_ver_t)dlsym(RTLD_NEXT, "_ZN7iEngine20mnCheckEngineVersionEiPt");
+    g_get_eng_ver = (fn_get_eng_ver_t)dlsym(RTLD_DEFAULT, "_ZN7iEngine16GetVersionStringEv");
+    if (!g_get_eng_ver) {
+        g_get_eng_ver = (fn_get_eng_ver_t)dlsym(RTLD_NEXT, "_ZN7iEngine16GetVersionStringEv");
+    }
+}
+
+u8 _ZN7iEngine20mnCheckEngineVersionEiPt(void *self, i32 api_ver, u16 *caller_ver) {
+    resolve_eng_ver_syms();
+    if (g_guard_enabled) {
+        u16 *use_ver = caller_ver;
+        u16 *eng_ver = g_get_eng_ver ? g_get_eng_ver(self) : (u16 *)0;
+        if (eng_ver && (!caller_ver || !u16_eq(caller_ver, eng_ver))) {
+            if (g_eng_ver_logged < 4) {
+                g_eng_ver_logged++;
+                char buf[224];
+                char *p = put_ts(buf);
+                p = put_str(p, "GUARD_ENGINE_VER_BRIDGE app=");
+                p = put_u16_ascii(p, caller_ver, 32U);
+                p = put_str(p, " lib=");
+                p = put_u16_ascii(p, eng_ver, 32U);
+                p = put_str(p, " api=");
+                p = put_i32(p, api_ver);
+                p = put_char(p, '\n');
+                log_line(buf, (i32)(p - buf));
+            }
+            use_ver = eng_ver;
+        }
+        return g_real_check_eng_ver ? g_real_check_eng_ver(self, api_ver, use_ver)
+                                    : (u8)(api_ver == 1 ? 1 : 0);
+    }
+    return g_real_check_eng_ver ? g_real_check_eng_ver(self, api_ver, caller_ver) : 0U;
 }

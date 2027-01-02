@@ -93,3 +93,28 @@ void _ZN13AppEngineBase16NotifyUISHCommonER5Event(void *this_ptr, void *ev) {
 int mock_get_real_notify_calls(void) { return g_real_notify_calls; }
 int mock_get_last_notify_id(void) { return g_last_notify_id; }
 int mock_get_last_notify_cmd(void) { return g_last_notify_cmd; }
+
+/* Mock iEngine::GetVersionString / mnCheckEngineVersion (DH 2025-02-14 key) */
+static unsigned short g_mock_eng_ver[] = {
+    'H','2','0','2','5','0','2','1','4','_','8','7','6','1','b','6','a',0
+};
+static int g_mock_eng_check_calls = 0;
+
+unsigned short *_ZN7iEngine16GetVersionStringEv(void *self) {
+    (void)self;
+    return g_mock_eng_ver;
+}
+
+unsigned char _ZN7iEngine20mnCheckEngineVersionEiPt(void *self, int api_ver, unsigned short *ver) {
+    (void)self;
+    g_mock_eng_check_calls++;
+    if (api_ver != 1 || !ver) return 0;
+    int i = 0;
+    while (g_mock_eng_ver[i] && ver[i]) {
+        if (g_mock_eng_ver[i] != ver[i]) return 0;
+        i++;
+    }
+    return (g_mock_eng_ver[i] == ver[i]) ? 1 : 0;
+}
+
+int mock_get_eng_check_calls(void) { return g_mock_eng_check_calls; }

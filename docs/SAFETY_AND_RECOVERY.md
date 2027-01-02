@@ -1,3 +1,40 @@
+# 복구 안정화 개발판 안내
+
+**아직 실차 설치 권장 릴리스가 아닙니다.** [RECOVERY_GOAL](RECOVERY_GOAL.md)에
+구현 범위, 실패 모드, 종료 기준과 미검증 내용을 기록했습니다.
+
+| 상태 또는 SD 마커 | 복구 관리자 동작 |
+|---|---|
+| DISABLE_GCS | 후보 교체보다 우선하여 순정 부팅. 기존 정상본·후보본은 변경하지 않음 |
+| UNINSTALL_GCS | 별도 보관한 순정 startup 파일의 해시·문법 검사 후 복원·재검증. 개발판에서는 백업 및 복구 파일/오버레이 보존 |
+| RESET_GCS_WATCHDOG | SD 마커를 먼저 한번만 소비하고 검증 가능한 활성본/후보본에 한해 hold 해제 |
+| 검증 실패 | 새 후보를 활성화하지 않거나 검증된 이전본/순정으로 폴백. 손상본은 검사할 수 있도록 보존 |
+| 업데이트 중 전원 상실 | 독립 관리자에서 pending 상태를 검사해 이전본 또는 순정으로 폴백 |
+| 필수 bind-mount 실패 | 이번 시작에 만든 마운트만 역순 해제. 해제 실패 가능성은 별도 로그; 정상 주행으로 간주하지 않음 |
+| 부팅 실패 누적 | 기록 오류·3회 실패 시 검증된 이전본 또는 순정 선택 |
+
+## 일반적인 변경 원칙
+
+- 개발판은 23개 페이로드와 별도 복구 스크립트 해시를 확인한 후 현재 버전과
+  독립된 후보 디렉터리에 스테이징합니다. 현재 활성본을 지우지 않습니다.
+- 일반 업데이트가 복구 관리자 자체를 변경하는 것을 금지합니다.
+- 항상 순정 상태에서 스테이징하고 결과를 확인한 이후 정차 상태에서 재시작합니다.
+- 공장 원본 시작 파일은 복구된 것으로 검증될 때까지 절대로 삭제하지 않습니다.
+- 주행 중 주기적인 SD remount/로그 쓰기는 제거했습니다. GCS_DIAG는 명시적으로
+  요청한 부팅 스냅샷만 기록합니다. 공유 로그에는 개인정보가 남을 수 있습니다.
+
+### 복구의 한계
+
+원본 루트 파일을 최초 수정하는 시점의 전원 유실 또는 물리 저장장치 고장은
+이 관리자가 실행되기도 전에 장애가 발생할 수 있습니다. 파일시스템 모의 시험 통과가
+실제 차량의 저장장치 내구성을 보장하지 않습니다. 공식 정비 경로가 필요할 수 있습니다.
+순정 기능과 운행 안전 관련 검증을 완료하기 전까지 실차 적용하지 마세요.
+
+
+## 이전 버전 역사적 안내
+
+아래 내용은 v1.2.3 감사 기준의 과거 설계 설명으로, 복구 개발판 동작과 다를 수 있습니다.
+
 # 안전장치 및 복구 가이드 (Safety & Recovery)
 
 이 프로젝트는 **벽돌 방지(Zero-Brick)** 를 최우선으로 설계되었습니다. `/boot`, BIOS, MICOM, I-BOX, 순정 `/app`, 순정 `BIN/APPNAVI`는 절대 수정하지 않습니다.
@@ -16,7 +53,7 @@
 
 ### Layer 3: 3-Strike 자동 부팅 루프 방지 (Watchdog)
 - `boot_hook.sh`는 부팅 시마다 `/usr_data/dh_gcs_v1/.boot_fail_count`를 1 증가시킵니다.
-- `post_boot.sh`가 부팅 후 +35초 시점에 `UIStateManagerDaemon`과 `dhavn_wm`이 정상 실행 중인지 확인하고, 정상이면 카운터를 `0`으로 리셋합니다.
+- `post_boot.sh`가 부팅 후 +35초 시점에 `UIStateManagerDaemon`, `dhavn_wm`, `AppProjection`(실제 실행 파일 `.real/AppProjection`)이 정상 실행 중인지 확인하고, 정상이면 카운터를 `0`으로 리셋합니다.
 - 만약 3회 연속 정상 부팅에 실패하면 **4번째 부팅부터 자동으로 오버레이를 건너뛰고 순정 DH로 부팅**합니다.
 - 원인 해결 후 SD 카드 최상위에 빈 파일 `RESET_GCS_WATCHDOG`를 넣고 재부팅하면 카운터가 다시 `0`으로 초기화됩니다.
 
@@ -28,17 +65,11 @@
 
 ## 3. 설치 시 안전 검증 절차 (`install_gcs_v1.sh`)
 1. **Step 0**: `/usr_data` 여유 공간 검사 (콜드 재설치 시 기존 `dh_gcs_v1` 회수 가능 용량 포함 최소 1.2 GB 확보)
-2. **Step 1**: 시스템 변경 **전** 22개 페이로드 전체 MD5 검증 (`boot_hook_v1.sh`·`post_boot_v1.sh` 포함, 1개라도 실패 시 즉시 중단)
+2. **Step 1**: 시스템 변경 **전** 22개 페이로드(boot_hook_v1.sh·post_boot_v1.sh 포함) 전체 MD5 검증 (1개라도 실패 시 즉시 중단)
 3. **Step 2**: 격리 폴더(`/usr_data/dh_gcs_v1` 또는 실행 중 업데이트 시 `${OV}_new`)에 스테이징
 4. **Step 3**: 스테이징된 바이너리/설정 17개 항목 MD5 재검증
-5. **Step 4**: `boot_hook.sh`, `post_boot.sh` MD5 재검증 + `AppProjection` 래퍼, `AppNavi.wrap`에 `/bin/dash -n` 문법 검사
-6. **Step 5**: `/etc/rc.d/rc.sysinit`을 `.dh_orig`로 원본 백업(MD5 일치 확인) → 후보 파일 `dash -n` 검사 → 원자적 `mv`(반환값 확인, 실패 시 `remount,ro` 후 즉시 중단) → `sync`·`remount,ro` 결과 로그 → 즉시 `mount -o remount,ro /`
-
-### 타 패치 흔적 경고 및 순정내비 비활성화 예방
-- `install_gcs_v1.sh`는 Step 5에서 `/etc/rc.d/rc.sysinit`을 검사해 `dh_gcs_v1`가 아닌 **비순정 훅 흔적**(다른 DH 패치가 남긴 `/usr_data`·`/navi` 등의 스크립트/바인드 흔적)이 보이면 설치를 막지 않되 로그(`proj_logs/install_v1_report.txt`)에 명확한 경고를 남깁니다. (오탐 방지를 위해 경고만 하고 중단하지 않음)
-- **패치 전 DH 순정 맵 최신화 권장**: 설치 전에 현대자동차 공식 내비게이션 업데이터로 DH 순정 맵/펌웨어를 최신 상태로 맞춰 두세요.
-- **타 패치 사용 중이면 순정 원복 후 설치**: 다른 패치가 남아 있으면 내비게이션 비활성 등 충돌이 생길 수 있으니 `UNINSTALL_GCS` 또는 순정 펌웨어로 원복한 뒤 설치하세요.
-- **설치 후 순정내비가 비활성된 경우**: 공식 업데이터 DH 맵을 SD 카드에 **꽂기만** 하세요. (**업데이트 버튼 X** — 버튼을 누르면 불필요한 재업데이트가 진행됩니다.)
+5. **Step 4**: `boot_hook.sh`, `post_boot.sh`, `AppProjection` 래퍼, `AppNavi.wrap`에 `/bin/dash -n` 문법 검사
+6. **Step 5**: `/etc/rc.d/rc.sysinit`을 `.dh_orig`로 원본 백업(MD5 일치 확인) → 후보 파일 `dash -n` 검사 → 원자적 `mv` → 즉시 `mount -o remount,ro /`
 
 ## 4. 콜드부팅 및 주행 진단 로그 수집 (`GCS_DIAG`)
 평소 주행 중에는 SD 카드 수명 보호를 위해 로그를 SD 카드에 쓰지 않습니다(`ro` 유지). 버그를 재현할 때만 SD 카드 최상위에 빈 파일 `GCS_DIAG`를 넣고 주행하면:
@@ -47,7 +78,7 @@
    - `.real/AppProjection`, `libaa_hud_bridge.so`, `libnavi_tbt_guard.so`, `navi_real/AppNavi` MD5 및 로그 앞 25줄
 2. 이후 **30초마다(최대 20분)** 변경분이 있거나 2분마다 `proj_logs/live_diag/`에 자동 백업 후 즉시 `ro` 리마운트:
    - `aa_hud_bridge.log` (최대 256 KB), `navi_tbt_guard.log` (최대 128 KB), `dmesg_tail.txt`, `system_filtered.log`, `state.txt`
-3. PC에서 `GenesisDH_Builder.exe`의 **`[버그 로그 묶기 (.zip)]`** 버튼으로 `bug_report_*.zip` 생성 후 [GitHub Issues](https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/issues/new/choose)에 첨부하세요. *(전화번호·도로명/목적지·곡명/아티스트·Bluetooth 기기명/MAC 주소 자동 마스킹, 문제 해결 후 `GCS_DIAG` 파일을 삭제하면 SD 쓰기 중단)*
+3. PC에서 `GenesisDH_Builder.exe`의 **`[버그 로그 묶기 (.zip)]`** 버튼으로 `bug_report_*.zip` 생성 후 [GitHub Issues](https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/issues/new/choose)에 첨부하세요. *(전화번호 자동 마스킹, 문제 해결 후 `GCS_DIAG` 파일을 삭제하면 SD 쓰기 중단)*
 
 ## 5. 콜드부팅 블루링크 로고가 유지되는 이유
 실차 진단(`v1_cold_boot_diag.txt`) 결과, Xorg 초기화 완료 직후 41ms 만에 주의문 화면(`EVT_AGREE_SHOW_OSD`)이 표시됩니다. 부팅 초기(0~21초)의 블루링크 로고는 **2014 DH SPI Flash BIOS**에 구워져 있으며(`Quickboot=1` + `SeamlessModeset=1`), Zero-Brick 원칙상 BIOS 영역을 건드리지 않기 위해 의도적으로 유지합니다.
