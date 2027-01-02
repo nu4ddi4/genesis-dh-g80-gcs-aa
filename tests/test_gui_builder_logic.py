@@ -354,7 +354,7 @@ class GuiLogicTests(unittest.TestCase):
             builder.assert_not_called()
 
     def test_normal_gui_starts_without_helper(self):
-        with patch.object(gui, "WizardApp") as builder:
+        with patch.object(gui, "_create_app") as builder:
             self.assertEqual(gui.main([]), 0)
             builder.return_value.mainloop.assert_called_once()
 
