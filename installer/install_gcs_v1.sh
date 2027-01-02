@@ -11,6 +11,9 @@ trap '' HUP TERM INT
 PATH=/sbin:/usr/sbin:/bin:/usr/bin:/app/bin
 export PATH
 
+# Epoch marker for the completion line written to install_v1_report.txt.
+START_TS=$(date +%s 2>/dev/null || echo 0)
+
 # Build-specific MD5s (auto-updated by tools/build_sd_package.py for each PC build)
 MD5_G80_OVERLAY_TAR="c79c71c410eb22e74cb41603116583f0"
 MD5_G80_PATCH_V3_TAR="baa83f3df74adcf612cfe86bf2481e5a"
@@ -19,7 +22,7 @@ MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
 MD5_BOOT_HOOK_SH="beffc1704e41bc9fb04a34c06dd7ebd5"
 MD5_POST_BOOT_SH="0996019045d1b0fcf8bfea6fd052d2ee"
-MD5_APPUPGRADE_SH="654c947b5ba60251cb59a1c6b57c6bbd"
+MD5_APPUPGRADE_SH="241f5788bf7497965485718541c1092d"
 MD5_RECOVERY_GUARD_SH="760e26c420809f44e43de2681824e946"
 
 LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
@@ -617,5 +620,17 @@ sync || exit 1
 # and the final sync succeeded. AppUpgrade's runner log is fresh for this run.
 [ -z "$SD_APPUPGRADE_MD5" ] || printf 'STAGING_APPUPGRADE_MD5=%s\n' "$SD_APPUPGRADE_MD5" || exit 1
 printf '%s\n' "STAGING_VERIFIED=1" || exit 1
+# Completion line: end timestamp plus elapsed seconds since START_TS, so the
+# real install duration can be read from install_v1_report.txt alone.
+END_DATE=$(date)
+END_TS=$(date +%s 2>/dev/null || echo 0)
+case "$START_TS" in ''|*[!0-9]*) START_TS=0 ;; esac
+case "$END_TS" in ''|*[!0-9]*) END_TS=0 ;; esac
+if [ "$START_TS" -gt 0 ] && [ "$END_TS" -ge "$START_TS" ]; then
+    ELAPSED=$((END_TS - START_TS))
+    log "End: ${END_DATE} (elapsed=${ELAPSED}s)"
+else
+    log "End: ${END_DATE} (elapsed=unknown)"
+fi
 sync || exit 1
 exit 0

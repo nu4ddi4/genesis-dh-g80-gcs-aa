@@ -9,6 +9,7 @@
 - **B7 `installer/install_gcs_v1.sh`**: 락 획득 직후 `trap ... 0`으로 모든 종료 경로에서 `/tmp/dh_gcs_v1_install.lock` 정리(이미 실행 중인 다른 인스턴스의 락은 건드리지 않음)
 - **B9 `installer/AppUpgrade`**: 설치 실패(exit code ≠ 0) 시 600초 대신 20초만 대기 후 AppUpgrade 해제
 - **B11 `src/hud_bridge/navi_tbt_guard.c`**: `/tmp/navi_tbt_guard.log`에 512 KiB 상한 — 초과 시 raw `lseek`/`ftruncate` syscall로 truncate 후 재사용(libc·새 외부 심볼 없음)
+- **설치 완료 기록·성공 후 대기 단축 (`installer/install_gcs_v1.sh`·`installer/AppUpgrade`)**: `install_v1_report.txt`에 시작 줄 외에 완료 줄 `End: <시각> (elapsed=<초>s)`를 남깁니다. `AppUpgrade`는 설치 성공(exit 0)·트리거 정리 성공·SD `ro` 복원·`sync`가 모두 확인되면 남은 600초를 채우지 않고 `HOLD_AFTER_SUCCESS_S=60`초만 유지한 뒤 종료합니다(정리·복원·sync 중 하나라도 실패하면 기존 600초 예산 유지). `MD5_APPUPGRADE_SH` 핀도 새 `AppUpgrade` 해시로 갱신. 포크 버전을 27.1.5로 올림
 
 ## v1.2.3 (순정 내비 SD 오류·호환 불가 업데이트 근본 해결 + 2015 DH CarPlay 개선)
 
