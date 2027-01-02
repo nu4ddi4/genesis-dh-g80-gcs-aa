@@ -12,6 +12,254 @@ fi
 
 SD_RESTORE_RO=0
 OUTBASE=""
+DH_GCS_PROGRESS_DIR=""
+# Progress is best-effort, scoped to this entry's existing lock. Write to
+# a private temporary file and publish by rename (no partial reads).
+progress_write() {
+    [ "$DH_GCS_PROGRESS_DIR" = /tmp/dh_proj_entry.lock ] || return 0
+    ( umask 077; printf '%s\n' "$1" > "$DH_GCS_PROGRESS_DIR/progress.$$" &&
+      [ ! -d /tmp/dh_gcs_progress ] &&
+      mv -f "$DH_GCS_PROGRESS_DIR/progress.$$" /tmp/dh_gcs_progress ) 2>/dev/null ||
+        rm -f "$DH_GCS_PROGRESS_DIR/progress.$$" 2>/dev/null || true
+}
+
+start_progress_banner() {
+    [ -x /usr/bin/python ] || return 0
+    (
+        export DISPLAY="${DISPLAY:-:0}"
+        if [ -z "$XAUTHORITY" ] && [ -r /home/meego/.Xauthority ]; then
+            export XAUTHORITY=/home/meego/.Xauthority
+        fi
+        exec /usr/bin/python - /tmp/dh_gcs_progress "$$" <<'DH_PROGRESS_PY'
+# ASCII, Python 2.6/2.7 and 3 compatible; X11 is optional.
+import os
+import sys
+import time
+import ctypes as C
+from ctypes import c_void_p as P, c_ulong as U, c_uint as N, c_int as I, c_long as L, c_char_p as S
+
+STATUS = '/tmp/dh_gcs_progress'
+MAX_AGE = 6 * 60 * 60
+
+def parse_status(raw):
+    if len(raw) > 512:
+        return None
+    try:
+        parts = raw.decode('ascii').strip().split('|')
+        if len(parts) != 4:
+            return None
+        pct, title, detail, state = parts
+        if not pct.isdigit() or len(pct) > 3:
+            return None
+        pct = int(pct)
+        if not 0 <= pct <= 100 or state not in ('run', 'ok', 'fail'):
+            return None
+        if state != 'run' and pct != 100:
+            return None
+        if not title or not detail or len(title) > 60 or len(detail) > 100:
+            return None
+        if any(ord(c) < 32 or ord(c) > 126 for c in title + detail):
+            return None
+        return pct, title, detail, state
+    except (ValueError, UnicodeError, AttributeError):
+        return None
+
+def read_status(path):
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read(513)
+            age = max(0, time.time() - os.fstat(f.fileno()).st_mtime)
+        if age > MAX_AGE:
+            return None
+        return parse_status(raw), age
+    except (IOError, OSError):
+        return None
+
+class SetAttrs(C.Structure):
+    _fields_ = [('bg_pix', U), ('bg_px', U), ('bd_pix', U), ('bd_px', U),
+                ('bit_g', I), ('win_g', I), ('bs', I), ('bp', U), ('bpx', U),
+                ('su', I), ('em', L), ('dnp', L), ('override_redirect', I),
+                ('cm', U), ('cur', U)]
+class Attrs(C.Structure):
+    _fields_ = [('x', I), ('y', I), ('w', I), ('h', I), ('bw', I), ('depth', I),
+                ('visual', P), ('root', U), ('cls', I), ('bg', I), ('wg', I),
+                ('bs', I), ('bp', U), ('bpx', U), ('su', I), ('cm', U),
+                ('mi', I), ('map_state', I), ('aem', L), ('yem', L),
+                ('dnp', L), ('or_', I), ('scr', P)]
+class ClassHint(C.Structure):
+    _fields_ = [('res_name', P), ('res_class', P)]
+class Color(C.Structure):
+    _fields_ = [('pixel', U), ('red', C.c_ushort), ('green', C.c_ushort),
+                ('blue', C.c_ushort), ('flags', C.c_char), ('pad', C.c_char)]
+
+def bind():
+    x = C.CDLL('libX11.so.6')
+    for name, result, args in [
+        ('XOpenDisplay', P, [S]), ('XDefaultScreen', I, [P]),
+        ('XDefaultRootWindow', U, [P]), ('XDisplayWidth', I, [P,I]),
+        ('XDisplayHeight', I, [P,I]), ('XDefaultColormap', U, [P,I]),
+        ('XAllocNamedColor', I, [P,U,S,C.POINTER(Color),C.POINTER(Color)]),
+        ('XQueryTree', I, [P,U,C.POINTER(U),C.POINTER(U),C.POINTER(C.POINTER(U)),C.POINTER(N)]),
+        ('XGetWindowAttributes', I, [P,U,C.POINTER(Attrs)]),
+        ('XGetClassHint', I, [P,U,C.POINTER(ClassHint)]),
+        ('XFree', I, [P]), ('XCreateSimpleWindow', U, [P,U,I,I,N,N,N,U,U]),
+        ('XChangeWindowAttributes', I, [P,U,U,C.POINTER(SetAttrs)]),
+        ('XStoreName', I, [P,U,S]), ('XCreateGC', P, [P,U,U,P]),
+        ('XSetForeground', I, [P,P,U]), ('XFillRectangle', I, [P,U,P,I,I,N,N]),
+        ('XDrawString', I, [P,U,P,I,I,S,I]), ('XLoadFont', U, [P,S]),
+        ('XListFonts', C.POINTER(S), [P,S,I,C.POINTER(I)]), ('XFreeFontNames', I, [C.POINTER(S)]),
+        ('XSetFont', I, [P,P,U]), ('XMapRaised', I, [P,U]),
+        ('XUnmapWindow', I, [P,U]), ('XDestroyWindow', I, [P,U]),
+        ('XFreeGC', I, [P,P]), ('XSync', I, [P,I]), ('XCloseDisplay', I, [P])]:
+        f = getattr(x,name)
+        f.restype, f.argtypes = result,args
+    return x
+
+def is_camera_up(x, dpy, root, own):
+    # Walk visible descendants too (reparenting WM). Any query failure or
+    # excess complexity is treated as unknown => no overlay.
+    stack = [root]
+    budget = 1024
+    while stack:
+        node = stack.pop()
+        rr, pr, n = U(), U(), N()
+        kids = C.POINTER(U)()
+        if not x.XQueryTree(dpy,node,C.byref(rr),C.byref(pr),C.byref(kids),C.byref(n)):
+            return True
+        try:
+            if n.value > budget:
+                return True
+            budget -= n.value
+            for i in range(n.value):
+                w = kids[i]
+                if w == own:
+                    continue
+                wa = Attrs()
+                if not x.XGetWindowAttributes(dpy,w,C.byref(wa)):
+                    return True
+                if wa.map_state != 2:
+                    continue
+                hint = ClassHint()
+                if x.XGetClassHint(dpy,w,C.byref(hint)):
+                    try:
+                        if any(C.string_at(p).lower() == b'appcamera'
+                               for p in (hint.res_name,hint.res_class) if p):
+                            return True
+                    finally:
+                        for p in (hint.res_name,hint.res_class):
+                            if p:
+                                x.XFree(p)
+                stack.append(w)
+        finally:
+            if kids:
+                x.XFree(kids)
+    return False
+
+def remaining(age):
+    return max(0, 60 - int(age))
+
+def show_banner(path, parent):
+    x = bind()
+    d = x.XOpenDisplay(None)
+    if not d:
+        return
+    win = gc = None
+    try:
+        screen = x.XDefaultScreen(d)
+        root = x.XDefaultRootWindow(d)
+        sw, sh = x.XDisplayWidth(d,screen), x.XDisplayHeight(d,screen)
+        if sw < 680 or sh < 300:
+            return
+        w,h = min(860, sw-40), 146
+        cmap = x.XDefaultColormap(d,screen)
+        def color(value):
+            a,b = Color(),Color()
+            if not x.XAllocNamedColor(d,cmap,value,C.byref(a),C.byref(b)):
+                raise RuntimeError('color unavailable')
+            return a.pixel
+        dark, white, muted, track = [color(v) for v in (b'#14212B',b'#FFFFFF',b'#B8CDDA',b'#344957')]
+        accents = dict((k,color(v)) for k,v in [('run',b'#29B6F6'),('ok',b'#43D17A'),('fail',b'#F05252')])
+        win = x.XCreateSimpleWindow(d,root,(sw-w)//2, max(12,sh//9),w,h,0,white,dark)
+        a = SetAttrs()
+        a.override_redirect = 1
+        x.XChangeWindowAttributes(d,win,1 << 9,C.byref(a))
+        x.XStoreName(d,win,b'DH GCS Install Progress')
+        gc = x.XCreateGC(d,win,0,None)
+        if not gc:
+            return
+        # "fixed" is the standard X11 fallback and avoids font dependencies.
+        names_n = I()
+        names = x.XListFonts(d,b'-*-fixed-bold-r-normal-*-20-*-*-*-*-*-iso8859-1',1,C.byref(names_n))
+        try:
+            font = x.XLoadFont(d,names[0] if names and names_n.value else b'fixed')
+        finally:
+            if names:
+                x.XFreeFontNames(names)
+        x.XSetFont(d,gc,font)
+        def rect(c, xx, yy, ww, hh):
+            x.XSetForeground(d,gc,c)
+            x.XFillRectangle(d,win,gc,xx,yy,ww,hh)
+        def label(c,xx,yy,value):
+            value = value.encode('ascii')
+            x.XSetForeground(d,gc,c)
+            x.XDrawString(d,win,gc,xx,yy,value,len(value))
+        visible = False
+        started = time.time()
+        while os.getppid() == parent and time.time()-started < MAX_AGE:
+            result = read_status(path)
+            if result is None:
+                break
+            status, age = result
+            if status is None or is_camera_up(x,d,root,win):
+                if visible:
+                    x.XUnmapWindow(d,win)
+                    x.XSync(d,0)
+                    visible = False
+                time.sleep(0.10)
+                continue
+            pct,title,detail,state = status
+            if state == 'ok' and remaining(age) == 0:
+                break
+            if not visible:
+                x.XMapRaised(d,win)
+                visible = True
+            accent = accents[state]
+            rect(dark,0,0,w,h)
+            rect(accent,0,0,8,h)
+            label(accent,24,25,'GENESIS DH / GCS INSTALLER')
+            label(white,24,54,title)
+            label(white,w-68,54,'%d%%' % pct)
+            label(muted,24,78,detail)
+            rect(track,24,96,w-48,14)
+            if pct:
+                rect(accent,24,96,(w-48)*pct//100,14)
+            if state == 'ok':
+                label(white,24,132,'Wait %02d seconds before turning off ignition.' % remaining(age))
+            elif state == 'fail':
+                label(white,24,132,'Keep power on until the original update screen closes.')
+            else:
+                label(muted,24,132,'Keep ignition on. Do not remove the SD card.')
+            x.XSync(d,0)
+            time.sleep(0.10)
+    finally:
+        if gc:
+            x.XFreeGC(d,gc)
+        if win:
+            x.XDestroyWindow(d,win)
+        x.XCloseDisplay(d)
+
+if __name__ == '__main__':
+    try:
+        show_banner(sys.argv[1], int(sys.argv[2]))
+    except Exception:
+        # Missing X11, fonts, display, or any other presentation problem
+        # must never affect the installer.
+        pass
+DH_PROGRESS_PY
+    ) >/dev/null 2>&1 &
+    return 0
+}
+
 
 # SD mount ownership: never remount an already-writable or unknown path.
 # Match the exact mountpoint, not a similarly named device or parent FS.
@@ -64,6 +312,9 @@ sd_restore_ro() {
 entry_cleanup() {
     entry_rc=$?
     sd_restore_ro || entry_rc=1
+    if [ "$DH_GCS_PROGRESS_DIR" = /tmp/dh_proj_entry.lock ]; then
+        rm -f /tmp/dh_gcs_progress "$DH_GCS_PROGRESS_DIR/progress.$$" 2>/dev/null || true
+    fi
     rmdir /tmp/dh_proj_entry.lock 2>/dev/null || true
     trap - 0
     exit "$entry_rc"
@@ -121,6 +372,15 @@ fi
 
 cp -f "$RUNNER_SRC" /tmp/dh_active_runner.sh &&
     chmod 755 /tmp/dh_active_runner.sh && sync || exit 1
+
+if [ "$MODE" = install_v1 ]; then
+    DH_GCS_PROGRESS_DIR=/tmp/dh_proj_entry.lock
+    export DH_GCS_PROGRESS_DIR
+    if rm -f /tmp/dh_gcs_progress 2>/dev/null; then
+        progress_write '10|1/4 File check|Verifying 23 payload files...|run' || true
+        [ ! -f /tmp/dh_gcs_progress ] || start_progress_banner || true
+    fi
+fi
 
 if command -v setsid >/dev/null 2>&1; then
     setsid /bin/sh /tmp/dh_active_runner.sh "$OUTBASE" </dev/null >"$RUNNER_LOG" 2>&1 &
@@ -224,6 +484,7 @@ if [ "$MODE" = "install_v1" ]; then
     if [ "$RUN_RC" -ne 0 ]; then
         echo "=== install failed (rc=$RUN_RC); short 20s wait ===" >> "$LOGDIR/00_entry.log" 2>&1
         sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
+        progress_write '100|INSTALL FAILED|Check SD proj_logs/00_entry.log|fail' || true
         sleep 20
     else
         clean_ok=1
@@ -234,10 +495,18 @@ if [ "$MODE" = "install_v1" ]; then
         sync || clean_ok=0
         if [ "$clean_ok" = 1 ]; then
             echo "=== install completed (elapsed=${WAITED}s); holding ${HOLD_AFTER_SUCCESS_S}s before exit ===" >> "$LOGDIR/00_entry.log" 2>&1
+            if grep -Fxq "STAGING_VERIFIED=1" "$RUNNER_LOG" 2>/dev/null; then
+                progress_write '100|INSTALL COMPLETE|Please turn off ignition after countdown|ok' || true
+            else
+                progress_write '100|INSTALL FAILED|Check SD proj_logs/00_entry.log|fail' || true
+            fi
             sleep "$HOLD_AFTER_SUCCESS_S"
-        elif [ "$WAITED" -lt 600 ]; then
-            # Keep the original total hold budget, not another 600 seconds.
-            sleep $((600 - WAITED))
+        else
+            progress_write '100|INSTALL FAILED|Check SD proj_logs/00_entry.log|fail' || true
+            if [ "$WAITED" -lt 600 ]; then
+                # Keep the original total hold budget, not another 600 seconds.
+                sleep $((600 - WAITED))
+            fi
         fi
     fi
 else
