@@ -66,7 +66,7 @@ class WizardTests(unittest.TestCase):
         target = gui.SDWriteTarget(root, 123, True, "blank" if blank else "map", 10**9)
         return gui.WizardSD(root, 123, True, gui.BADGE_CLEAN, marker, target,
                             "아직 백업 없음 — 설치할 때 자동 저장돼요",
-                            "차량 순정 버전 정보가 없어요" if blank else "")
+                            "차량 순정 버전 정보 없음 — 업데이트가 인식되지 않을 수 있습니다" if blank else "")
 
     def plan(self, sd, mode="install", recovery="DISABLE_GCS", flags=None, clear=False):
         ops = gui.wizard_marker_operations(sd, mode, recovery, flags or {}, clear)
@@ -82,7 +82,7 @@ class WizardTests(unittest.TestCase):
         self.assertEqual(result.target.kind, "blank")
         self.assertIsNone(result.markers)
         self.assertEqual(result.badge, gui.BADGE_CLEAN)
-        self.assertIn("차량 순정 버전 정보가 없어요", result.warning)
+        self.assertIn("차량 순정 버전 정보 없음", result.warning)
 
     def test_scan_lists_removable_fat32_without_map_filter(self):
         import ctypes
@@ -109,19 +109,34 @@ class WizardTests(unittest.TestCase):
             self.plan(self.snapshot(KEEP_INSTALLER="blocked"))
 
     def test_install_preserves_recovery_without_explicit_clear(self):
-        sd = self.snapshot(DISABLE_GCS="active", RESET_GCS_WATCHDOG="active", GCS_DIAG="active")
+        sd = self.snapshot(DISABLE_GCS="active", RESET_GCS_WATCHDOG="active")
         self.assertEqual(self.plan(sd).operations, ())
-        self.assertIn("임시 순정 모드 (DISABLE_GCS)은(는) 그대로 유지돼요", gui.wizard_summary(self.plan(sd)))
+        self.assertIn("임시 순정 모드 (지속형) (DISABLE_GCS)", gui.wizard_summary(self.plan(sd)))
         self.assertEqual(self.plan(sd, clear=True).operations, (("DISABLE_GCS", False),))
         self.assertNotIn(("RESET_GCS_WATCHDOG", False), self.plan(sd).operations)
+
+    def test_gcs_diag_can_be_turned_off_when_active(self):
+        sd = self.snapshot(GCS_DIAG="active")
+        self.assertEqual(self.plan(sd, flags={"GCS_DIAG": False}).operations, (("GCS_DIAG", False),))
+        self.assertEqual(self.plan(sd, flags={"GCS_DIAG": True}).operations, ())
+        summary = gui.wizard_summary(self.plan(sd, flags={"GCS_DIAG": False}))
+        self.assertIn("꺼질 옵션: 진단 로그 기록 (GCS_DIAG)", summary)
+        app = self.create_app()
+        app._wizard_accept_snapshot(sd)
+        self.assertTrue(app.flag_vars["GCS_DIAG"].get())
+        self.assertEqual(app.flag_checks["GCS_DIAG"].settings["text"], "진단 로그 기록 (GCS_DIAG)")
+        self.assertEqual(app.flag_checks["GCS_DIAG"].settings["state"], "normal")
+        app.flag_vars["GCS_DIAG"].set(False)
+        app._builder_input_ok = True
+        self.assertEqual(app._wizard_plan_from_inputs().operations, (("GCS_DIAG", False),))
 
     def test_recovery_exclusive_and_flags(self):
         sd = self.snapshot(DISABLE_GCS="active", KEEP_INSTALLER="active")
         plan = self.plan(sd, mode="recovery", recovery="UNINSTALL_GCS", flags={"GCS_DIAG": True})
         self.assertEqual(plan.operations, (("UNINSTALL_GCS", True), ("DISABLE_GCS", False),
                                            ("KEEP_INSTALLER", False), ("GCS_DIAG", True)))
-        self.assertIn("처음 순정 상태로 완전히 되돌리기 (UNINSTALL_GCS)", gui.wizard_summary(plan))
-        self.assertIn("진단 기록 남기기 (GCS_DIAG)", gui.wizard_summary(plan))
+        self.assertIn("완전 복원 (UNINSTALL_GCS)", gui.wizard_summary(plan))
+        self.assertIn("진단 로그 기록 (GCS_DIAG)", gui.wizard_summary(plan))
 
     def test_worker_checks_before_build_and_copy_then_flags(self):
         sd = self.snapshot(blank=True)
@@ -265,25 +280,25 @@ class WizardTests(unittest.TestCase):
 
         installed = self.snapshot()._replace(badge=gui.BADGE_INSTALLED)
         current, _backup, nxt = gui.wizard_sd_guide(installed)
-        self.assertEqual(current, "이미 설치 파일이 들어 있음")
+        self.assertEqual(current, "설치 파일 있음")
         self.assertIn("업데이트", nxt)
 
         temp = self.snapshot(DISABLE_GCS="active")
         current, _backup, nxt = gui.wizard_sd_guide(temp)
-        self.assertEqual(current, "임시 순정 모드가 켜져 있음")
-        self.assertIn("복구 모드도 같이 끄기", nxt)
+        self.assertEqual(current, "임시 순정 모드 켜짐")
+        self.assertIn("기존 순정·삭제 설정 해제", nxt)
 
         full = self.snapshot(UNINSTALL_GCS="active")
-        self.assertEqual(gui.wizard_sd_guide(full)[0], "완전 복원 요청이 켜져 있음")
-        self.assertIn("복원이 시작돼요", gui.wizard_sd_guide(full)[2])
+        self.assertEqual(gui.wizard_sd_guide(full)[0], "완전 복원 요청됨")
+        self.assertIn("복원이 시작", gui.wizard_sd_guide(full)[2])
 
         readonly = self.snapshot()._replace(writable=False)
         self.assertIn("읽기 전용", gui.wizard_sd_guide(readonly)[2])
 
         for raw, expected in (
             ("순정 백업 확인 필요", "확인 필요"),
-            ("아직 백업 없음 — 설치할 때 자동 저장돼요", "설치할 때 자동으로 저장돼요"),
-            ("아직 백업 없음 — 자동 저장할 순정 파일이 없어요", "이 카드에 없어요"),
+            ("아직 백업 없음 — 설치할 때 자동 저장돼요", "설치 시 자동 저장"),
+            ("아직 백업 없음 — 자동 저장할 순정 파일이 없어요", "자동 저장 불가"),
         ):
             backup = gui.wizard_sd_guide(self.snapshot()._replace(backup=raw))[1]
             self.assertIn(expected, backup)
@@ -291,16 +306,15 @@ class WizardTests(unittest.TestCase):
     def test_next_steps_are_tailored_per_mode(self):
         sd = self.snapshot()
         pc = gui.wizard_next_steps(gui.WizardPlan(None, "pc", "", "source", "output", None, ()))
-        self.assertIn("PC에 설치 파일이 만들어졌어요", pc)
-        self.assertIn("순정 SD 카드를 따로 백업", pc)
+        self.assertIn("PC에 설치 파일", pc)
+        self.assertIn("순정 SD를 따로 백업", pc)
         install = gui.wizard_next_steps(self.plan(sd))
-        self.assertIn("SW 정보/업데이트", install)
-        self.assertIn("Android Auto 화면", install)
+        self.assertEqual(install, "1. SD 꽂고 시동\n2. [업데이트] 실행\n3. 재시동 (새 G80 적용)")
         temp = gui.wizard_next_steps(self.plan(sd, mode="recovery", recovery="DISABLE_GCS"))
-        self.assertIn("원래 제네시스 화면으로 켜져요", temp)
-        self.assertIn("복구 모드도 같이 끄기", temp)
+        self.assertIn("순정 화면으로 켜집니다", temp)
+        self.assertIn("기존 순정·삭제 설정 해제", temp)
         full = gui.wizard_next_steps(self.plan(sd, mode="recovery", recovery="UNINSTALL_GCS"))
-        self.assertIn("복원이 시작돼요", full)
+        self.assertIn("복원이 시작", full)
         self.assertIn("정비 지원", full)
 
     def test_summary_uses_plain_korean_labels_for_all_modes(self):
@@ -313,10 +327,12 @@ class WizardTests(unittest.TestCase):
         self.assertNotIn("AppUpgrade", install)
         pc = gui.wizard_summary(gui.WizardPlan(None, "pc", "", "source", "output", 190, ()))
         self.assertIn("PC에만 설치 파일 만들기", pc)
-        self.assertIn("SD 카드에 아무것도 쓰지 않아요", pc)
+        self.assertIn("SD 미변경", pc)
 
     def test_headless_friendly_copy_empty_state_summary_and_next_steps(self):
+        self.assertNotIn(gui.__version__, gui.APP_TITLE)
         app = self.create_app()
+        self.assertEqual(app.update_status_var.get(), "")
         self.assertEqual(app.check_btn.settings["text"], "SD 검사")
         self.assertEqual(app.logs_btn.settings["text"], "진단 로그 ZIP")
         self.assertEqual(app.issue_btn.settings["text"], "문제 제보")
@@ -325,41 +341,50 @@ class WizardTests(unittest.TestCase):
         self.assertEqual(app.open_btn.settings["text"], "완성 폴더 열기")
         self.assertEqual(app.preserved_btn.settings["text"], "보존된 폴더 열기")
         self.assertEqual(app.backup_btn.settings["text"], "SD 백업 폴더 열기")
-        self.assertEqual(app.log_toggle.settings["text"], "▸ 자세히 보기 (개발자용 로그)")
-        self.assertFalse(app.log_box.visible)
-        app._wizard_toggle_log()
-        self.assertTrue(app.log_box.visible)
-        self.assertTrue(app.log_toggle.settings["text"].startswith("▾ 자세히 보기 (개발자용 로그)"))
-        app._wizard_toggle_log()
-        self.assertFalse(app.log_box.visible)
-        self.assertTrue(app.log_toggle.settings["text"].startswith("▸ 자세히 보기 (개발자용 로그)"))
+        self.assertEqual(app.details_toggle.settings["text"], "▸ 폴더 · 로그 보기")
+        self.assertFalse(app.details_frame.visible)
+        self.assertFalse(app.preserved_btn.visible)
+        app.details_toggle.pack()
+        app._wizard_toggle_details()
+        self.assertTrue(app.details_frame.visible)
+        self.assertEqual(app.details_toggle.settings["text"], "▾ 폴더 · 로그 보기")
+        app._wizard_toggle_details()
+        self.assertFalse(app.details_frame.visible)
+        self.assertEqual(app.details_toggle.settings["text"], "▸ 폴더 · 로그 보기")
 
         app._sd_busy = True
         app._wizard_generation = 3
         app._handle_custom_event("wizard_scan", (3, [], None))
-        self.assertEqual(app.badge_var.get(), "아직 SD 카드가 보이지 않아요")
+        self.assertEqual(app.badge_var.get(), "SD 카드 없음")
         self.assertEqual(app.sd_status_var.get(),
-                         "카드를 PC에 꽂고 [새로 고침]을 눌러 주세요. 카드가 안 보이면 [직접 선택…]으로 찾아보세요.")
+                         "SD를 PC에 꽂고 [새로 고침]을 누르세요. 안 보이면 [직접 선택…].")
 
         app._wizard_accept_snapshot(self.snapshot(DISABLE_GCS="active"))
-        self.assertEqual(app.sd_state_var.get(), "임시 순정 모드가 켜져 있음")
-        self.assertIn("아직 없음", app.sd_backup_var.get())
-        self.assertIn("복구 모드도 같이 끄기", app.sd_next_var.get())
+        self.assertEqual(app.sd_state_var.get(), "임시 순정 모드 켜짐")
+        self.assertIn("없음", app.sd_backup_var.get())
+        self.assertIn("기존 순정·삭제 설정 해제", app.sd_next_var.get())
 
         app._wizard_active_plan = self.plan(self.snapshot())
         with patch.object(gui.messagebox, "showinfo"):
             app._handle_custom_event("wizard_result", gui.WizardResult(Path("pkg"), None, "", None))
         self.assertTrue(app._work_done)
         self.assertTrue(app.next_steps_frame.visible)
-        self.assertIn("SW 정보/업데이트", app.next_steps_var.get())
-        self.assertEqual(app.wizard_title.get(), "4. 준비가 끝났어요")
+        self.assertIn("1. SD 꽂고 시동", app.next_steps_var.get())
+        self.assertEqual(app.wizard_title.get(), "4. 완료")
+        self.assertEqual(app.wizard_subtitle.get(), "")
+        self.assertFalse(app.progress_status_label.visible)
+        self.assertTrue(app.details_toggle.visible)
+        self.assertFalse(app.details_frame.visible)
+        self.assertTrue(app.open_btn.visible)
+        self.assertFalse(app.preserved_btn.visible)
 
         failed = self.create_app()
         failed._wizard_active_plan = self.plan(self.snapshot())
         with patch.object(gui.messagebox, "showerror"):
             failed._handle_custom_event("wizard_result", gui.WizardResult(None, None, "중단", None))
         self.assertFalse(failed.next_steps_frame.visible)
-        self.assertIn("작업을 멈췄어요", failed.status_var.get())
+        self.assertIn("작업 중단", failed.status_var.get())
+        self.assertTrue(failed.details_frame.visible)
 
     def test_disable_once_default_on_only_for_already_patched_update(self):
         clean = self.snapshot()
@@ -380,16 +405,16 @@ class WizardTests(unittest.TestCase):
         self.assertNotIn(("DISABLE_GCS", True), plan.operations)
         summary = gui.wizard_summary(plan)
         self.assertIn(gui.ONE_SHOT_FLOW, summary)
-        self.assertIn("1회성 순정 부팅(자동 소모) (DISABLE_GCS_ONCE)", summary)
+        self.assertIn("1회성 순정 부팅 (자동 소모) (DISABLE_GCS_ONCE)", summary)
         self.assertIn("임시 순정 모드", gui.MARKER_LABELS["DISABLE_GCS"])
         self.assertEqual(gui.ONE_SHOT_FLOW,
-                         "1. 카드 꽂고 시동 켜기(1회 순정 부팅, 마커 자동 소모) → 2. 업데이트 누르기 → 3. 시동 껐다 켜기(새 G80 부팅)")
-        self.assertIn(gui.ONE_SHOT_FLOW, gui.wizard_next_steps(plan))
-        self.assertIn("DISABLE_GCS_ONCE", gui.wizard_next_steps(plan))
-        # Unpatched stock SD keeps the existing checklist and never adds the marker on its own.
+                         "1. SD 꽂고 시동 (1회 순정 부팅) → 2. [업데이트] 실행 → 3. 재시동 (새 G80 적용)")
+        self.assertEqual(gui.wizard_next_steps(plan),
+                         "1. SD 꽂고 시동 (1회 순정 부팅)\n2. [업데이트] 실행\n3. 재시동 (새 G80 적용)")
+        # Unpatched stock SD keeps the generic checklist and never adds the marker on its own.
         clean_plan = self.plan(self.snapshot())
         self.assertNotIn(("DISABLE_GCS_ONCE", True), clean_plan.operations)
-        self.assertNotIn(gui.ONE_SHOT_FLOW, gui.wizard_next_steps(clean_plan))
+        self.assertNotIn("1회 순정 부팅", gui.wizard_next_steps(clean_plan))
 
     def test_one_shot_toggle_clear_and_active_marker_keeps_flow(self):
         sd = self.snapshot(DISABLE_GCS_ONCE="active")._replace(badge=gui.BADGE_INSTALLED)
@@ -398,7 +423,7 @@ class WizardTests(unittest.TestCase):
         self.assertEqual(self.plan(sd, flags={"DISABLE_GCS_ONCE": True}).operations, ())
         active_plan = self.plan(sd, flags={"DISABLE_GCS_ONCE": True})
         self.assertIn(gui.ONE_SHOT_FLOW, gui.wizard_summary(active_plan))
-        self.assertIn(gui.ONE_SHOT_FLOW, gui.wizard_next_steps(active_plan))
+        self.assertIn("1회 순정 부팅", gui.wizard_next_steps(active_plan))
         cleared = self.plan(sd, flags={"DISABLE_GCS_ONCE": False})
         self.assertNotIn(gui.ONE_SHOT_FLOW, gui.wizard_summary(cleared))
         recovery = self.plan(self.snapshot(), mode="recovery", recovery="DISABLE_GCS",

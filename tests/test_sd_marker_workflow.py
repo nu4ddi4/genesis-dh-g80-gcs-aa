@@ -37,11 +37,17 @@ class MarkerTests(unittest.TestCase):
         snap = w.set_sd_marker(snap, "DISABLE_GCS", True)
         self.assertEqual(marker.read_bytes(), b"user content")
 
-    def test_create_diagnostics_bytes_and_create_only(self):
+    def test_create_and_clear_diagnostics_but_watchdog_is_create_only(self):
         snap = w.set_sd_marker(self.get(), "GCS_DIAG", True)
         self.assertEqual((self.root / "GCS_DIAG").read_bytes(), b"DIAG\n")
-        with self.assertRaises(ValueError):
-            w.set_sd_marker(snap, "GCS_DIAG", False)
+        self.assertIn("GCS_DIAG", w.SD_CLEARABLE_MARKERS)
+        snap = w.set_sd_marker(snap, "GCS_DIAG", False)
+        self.assertEqual(snap.states["GCS_DIAG"], "inactive")
+        self.assertFalse((self.root / "GCS_DIAG").exists())
+        (self.root / "gcs_diag.txt").write_bytes(b"DIAG\n")
+        self.assertEqual(self.get().states["GCS_DIAG"], "active")
+        self.assertFalse((w.set_sd_marker(self.get(), "GCS_DIAG", False).states["GCS_DIAG"] == "active"))
+        self.assertFalse((self.root / "gcs_diag.txt").exists())
         snap = w.set_sd_marker(snap, "RESET_GCS_WATCHDOG", True)
         self.assertEqual((self.root / "RESET_GCS_WATCHDOG").read_bytes(), b"")
         with self.assertRaises(ValueError):

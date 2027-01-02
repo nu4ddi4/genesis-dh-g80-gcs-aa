@@ -244,6 +244,30 @@ class GuiLogicTests(unittest.TestCase):
             self.assertIn("DISABLE_GCS_ONCE", ask.call_args.args[1])
             mutate.assert_called_once_with(updated, "DISABLE_GCS_ONCE", False)
 
+    def test_sd_diag_marker_requires_consent_to_clear(self):
+        a = self.app
+        original = self.sd_snapshot(GCS_DIAG="active")
+        a._sd_snapshot = original
+        with patch.object(gui.messagebox, "askyesno", return_value=False) as ask, \
+             patch.object(gui, "set_sd_marker") as mutate, patch.object(gui.threading, "Thread") as thread:
+            a._change_sd_marker("GCS_DIAG", False)
+            self.assertEqual(ask.call_args.kwargs["default"], gui.messagebox.NO)
+            self.assertIn("GCS_DIAG", ask.call_args.args[1])
+            mutate.assert_not_called()
+            thread.assert_not_called()
+        self.assertFalse(a._sd_busy)
+        a._events = queue.Queue()
+        updated = self.sd_snapshot()
+        def launch(*args, **kwargs):
+            kwargs["target"]()
+            return Mock()
+        with patch.object(gui.messagebox, "askyesno", return_value=True), \
+             patch.object(gui, "set_sd_marker", return_value=updated) as mutate, \
+             patch.object(gui.threading, "Thread", side_effect=launch):
+            a._change_sd_marker("GCS_DIAG", False)
+            mutate.assert_called_once_with(original, "GCS_DIAG", False)
+        self.assertEqual(a._events.get_nowait(), ("sd_job", (updated, None, "GCS_DIAG 해제")))
+
     def test_sd_uninstall_passes_original_identity_after_consent(self):
         a = self.app
         original = self.sd_snapshot()

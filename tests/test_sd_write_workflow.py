@@ -267,6 +267,19 @@ class SDWriterTests(unittest.TestCase):
         self.assertEqual((self.root / "AppUpgrade").read_bytes(), self.stock)
         self.assertFalse((self.root / "INSTALL_GCS_V1").exists())
 
+    def test_published_file_tamper_is_caught_by_final_full_verification(self):
+        (self.root / "System Volume Information").mkdir()
+        real = w._sd_move
+        def tamper(source, destination, target):
+            real(source, destination, target)
+            if source.parent.name.startswith(".dh_gcs_stage_") and destination.name == "g80_overlay.tar":
+                destination.write_bytes(b"tampered after move")
+        with patch.object(w, "_sd_move", side_effect=tamper):
+            with self.assertRaises(w.SDWriteError):
+                self.copy()
+        self.assertFalse((self.root / "g80_overlay.tar").exists())
+        self.assertFalse((self.root / "INSTALL_GCS_V1").exists())
+
     def test_publish_failure_rolls_back(self):
         self.map_card()
         real = w._sd_move
