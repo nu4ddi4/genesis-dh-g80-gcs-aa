@@ -28,10 +28,11 @@ from pathlib import Path
 import sys
 import time
 import traceback
-from builder_updater import PreparedUpdate, launch_update_helper, run_apply_update, signal_update_started
+from builder_updater import PreparedUpdate, launch_update_helper, run_apply_update, signal_update_started, _current_target
 
 ROLE = {role!r}
-target = Path(sys.executable)
+# Match prepare_update's canonical path (Windows TEMP may contain 8.3 aliases).
+target = Path(sys.executable).resolve(strict=True)
 args = sys.argv[1:]
 
 def digest(p):
@@ -49,7 +50,9 @@ if args and args[0] == "--fixture-update":
         (target.parent / "handoff.txt").write_text(str(log), encoding="utf-8")
         raise SystemExit(0)
     except Exception:
-        (target.parent / "fixture-error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+        (target.parent / "fixture-error.txt").write_text(
+            traceback.format_exc() + "\\nfixture target=" + str(target) + "\\nactual target=" + str(_current_target()),
+            encoding="utf-8")
         raise SystemExit(1)
 
 # The new process signals startup only when initialization succeeds.
@@ -76,7 +79,7 @@ class WindowsNativeUpdate(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="Genesis native update ", ignore_cleanup_errors=True)
         cls.addClassCleanup(cls.temp.cleanup)
-        cls.root = Path(cls.temp.name)
+        cls.root = Path(cls.temp.name).resolve(strict=True)
         cls.images = {}
         for role in ("old", "new"):
             folder = cls.root / role
