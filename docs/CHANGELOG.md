@@ -10,6 +10,7 @@
 - **B9 `installer/AppUpgrade`**: 설치 실패(exit code ≠ 0) 시 600초 대신 20초만 대기 후 AppUpgrade 해제
 - **B11 `src/hud_bridge/navi_tbt_guard.c`**: `/tmp/navi_tbt_guard.log`에 512 KiB 상한 — 초과 시 raw `lseek`/`ftruncate` syscall로 truncate 후 재사용(libc·새 외부 심볼 없음)
 - **설치 완료 기록·성공 후 대기 단축 (`installer/install_gcs_v1.sh`·`installer/AppUpgrade`)**: `install_v1_report.txt`에 시작 줄 외에 완료 줄 `End: <시각> (elapsed=<초>s)`를 남깁니다. `AppUpgrade`는 설치 성공(exit 0)·트리거 정리 성공·SD `ro` 복원·`sync`가 모두 확인되면 남은 600초를 채우지 않고 `HOLD_AFTER_SUCCESS_S=60`초만 유지한 뒤 종료합니다(정리·복원·sync 중 하나라도 실패하면 기존 600초 예산 유지). `MD5_APPUPGRADE_SH` 핀도 새 `AppUpgrade` 해시로 갱신. 포크 버전을 27.1.5로 올림
+- **설치 진행 배너 (`installer/AppUpgrade`·`installer/install_gcs_v1.sh`)**: 설치 중 X11 오버레이로 10/45/90% 진행 단계와 완료(100%, 녹색)/실패(적색)를 표시합니다. `AppUpgrade`에 Python 2.6/2.7/3 호환 ctypes·libX11 렌더러를 내장하며 새 SD 산출물은 없습니다. 상태 파일 `/tmp/dh_gcs_progress`는 원자적으로 갱신되고, Python·X11 부재나 상태 손상 시에도 설치는 계속됩니다. `AppCamera` 창이 보이면 배너를 숨깁니다. 녹색은 수신 확인·exit 0·트리거 정리·`ro` 복원·`sync`가 모두 성공했을 때만 표시합니다. Xvfb 캡처와 미검증 항목은 [설치 진행 배너 문서](docs/INSTALL_PROGRESS_BANNER.md) 참고. 포크 버전을 27.1.6으로 올림
 
 ## v1.2.3 (순정 내비 SD 오류·호환 불가 업데이트 근본 해결 + 2015 DH CarPlay 개선)
 

@@ -1,7 +1,6 @@
-# Install progress banner (Draft)
+# Install progress banner
  
-Base: v27.1.5. The builder version remains 27.1.5 on this draft;
-bump to 27.1.6 only as part of a separately approved release.
+Base: v27.1.5. Merged for release v27.1.6; builder version bumped to 27.1.6.
 
 - Four milestone percentages are phase indicators, not byte-level estimates.
 - AppUpgrade embeds the optional ASCII Python 2.6/2.7/3-compatible ctypes
@@ -40,5 +39,5 @@ used a private temporary directory, no physical SD or vehicle was touched.
 
 Vehicle MeeGo Python 2.x runtime, actual AppCamera identity/timing including
 hardware camera surfaces, actual AppSettings update window z-order, and
-vehicle installation are NOT validated by Xvfb. This remains a Draft PR;
-no release or tag, no real-car installation recommendation.
+vehicle installation are NOT validated by Xvfb. The banner ships in v27.1.6
+as an optional overlay; these items stay unverified on a real vehicle.
