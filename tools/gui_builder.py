@@ -29,8 +29,12 @@ from builder_workflow import (  # noqa: E402
     VerifiedPackagePublishError, build_verified_package, select_firmware, validate_output_parent,
 )
 from collect_logs import check_sd_card, collect_bug_report_zip, create_gcs_diag_marker  # noqa: E402
+from builder_updater import (  # noqa: E402
+    __version__, check_for_update, can_auto_update, prepare_update, launch_update_helper,
+    discard_prepared_update, ReleaseInfo, PreparedUpdate,
+)
 
-APP_TITLE = "제네시스 DH 안드로이드 오토 · SD 패키지 준비 (개발판)"
+APP_TITLE = f"제네시스 DH 안드로이드 오토 · SD 패키지 준비 (v{__version__} 개발판)"
 GITHUB_ISSUES_URL = "https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/issues/new/choose"
 
 DPI_PRESETS: list[tuple[str, int | None]] = [
@@ -67,6 +71,12 @@ class BuilderApp(tk.Tk):
 
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
         self._running = False
+        self._update_checking = False
+        self._update_downloading = False
+        self._update_applying = False
+        self._pending_release: ReleaseInfo | None = None
+        self._last_update_release: ReleaseInfo | None = None
+        self._offered_versions: set[str] = set()
         self._validation_after: str | None = None
         self._validation_generation = 0
         self._validation_requests: queue.Queue[tuple[int, str, str]] = queue.Queue(maxsize=1)
@@ -83,6 +93,7 @@ class BuilderApp(tk.Tk):
         self.custom_dpi_var = tk.StringVar(value="190")
         self.g80_check_var = tk.StringVar(value="")
         self.preserved_var = tk.StringVar(value="")
+        self.update_status_var = tk.StringVar(value=f"현재 v{__version__}")
 
         self._build_ui()
         threading.Thread(target=self._validation_worker, daemon=True).start()
@@ -90,6 +101,7 @@ class BuilderApp(tk.Tk):
         self.out_var.trace_add("write", lambda *_: self._validate_g80_hint())
         self._validate_g80_hint()
         self.after(100, self._poll_events)
+        self.after(750, lambda: self._begin_update_check(manual=False))
 
     def _build_ui(self) -> None:
         container = ttk.Frame(self, padding=12)
@@ -102,6 +114,11 @@ class BuilderApp(tk.Tk):
             font=("Segoe UI", 13, "bold"),
         )
         hdr.pack(anchor="w", pady=(0, 2))
+        updates = ttk.Frame(container)
+        updates.pack(fill="x", pady=(0, 4))
+        self.update_btn = ttk.Button(updates, text="업데이트 확인", command=self._manual_update_check)
+        self.update_btn.pack(side="left", padx=(0, 8))
+        ttk.Label(updates, textvariable=self.update_status_var, wraplength=570).pack(side="left")
         sub = ttk.Label(
             container,
             text="① 공식 G80 펌웨어 선택  →  ② PC 저장 폴더 선택  →  ③ 패키지 검증 및 생성",
@@ -281,7 +298,7 @@ class BuilderApp(tk.Tk):
 
     def _validate_g80_hint(self) -> None:
         """Debounce edits and avoid filesystem calls on Tk's event thread."""
-        if self._running:
+        if self._running or self._update_downloading:
             return
         self._cancel_validation()
         self.build_btn.configure(state="disabled")
@@ -297,7 +314,7 @@ class BuilderApp(tk.Tk):
 
     def _queue_validation(self) -> None:
         self._validation_after = None
-        if self._running:
+        if self._running or self._update_downloading:
             return
         request = (self._validation_generation, self.g80_var.get(), self.out_var.get())
         # Keep only the newest waiting request. One daemon worker is sufficient
@@ -322,7 +339,7 @@ class BuilderApp(tk.Tk):
             self._events.put(("validation", (generation, ok, hint)))
 
     def _apply_validation(self, generation: int, ok: bool, hint: str) -> None:
-        if self._running or generation != self._validation_generation:
+        if self._running or self._update_downloading or generation != self._validation_generation:
             return
         self.g80_hint.configure(foreground="#0a7d32" if ok else "#a33b00")
         self.g80_check_var.set(hint)
@@ -342,6 +359,7 @@ class BuilderApp(tk.Tk):
             self.build_btn.configure(state="disabled")
         else:
             self._validate_g80_hint()
+        self._sync_update_controls()
 
     def _open_last_output(self) -> None:
         if self._last_output is not None:
@@ -357,6 +375,12 @@ class BuilderApp(tk.Tk):
             open_folder(self._last_preserved_output)
 
     def _on_close(self) -> None:
+        if self._update_applying:
+            messagebox.showinfo("업데이트 준비 중", "안전한 교체 도우미 시작을 확인 중입니다. 잠시 기다려 주세요.")
+            return
+        if self._update_downloading:
+            if not messagebox.askyesno("다운로드 중 · 종료?", "다운로드가 아직 끝나지 않았습니다. 종료하면 검증되지 않은 파일은 실행되지 않으며 기존 EXE는 유지됩니다. 정말 종료하시겠습니까?", default=messagebox.NO):
+                return
         if self._running:
             if not messagebox.askyesno(
                 "생성 진행 중 · 강제 종료?",
@@ -385,7 +409,7 @@ class BuilderApp(tk.Tk):
         self.log_box.configure(state="disabled")
 
     def _start_build(self) -> None:
-        if self._running:
+        if self._running or self._update_downloading:
             return
         try:
             # Snapshot only strings here; verify again in the build thread.
@@ -422,6 +446,132 @@ class BuilderApp(tk.Tk):
         # process alive indefinitely. Unpublished folders are never auto-used.
         threading.Thread(target=worker, daemon=True).start()
 
+    def _sync_update_controls(self) -> None:
+        busy = self._running or self._update_checking or self._update_downloading
+        self.update_btn.configure(state="disabled" if busy else "normal")
+
+    def _manual_update_check(self) -> None:
+        if self._running or self._update_downloading or self._update_checking:
+            return
+        self._begin_update_check(manual=True)
+
+    def _begin_update_check(self, manual: bool) -> None:
+        if self._update_checking or self._update_downloading:
+            return
+        self._update_checking = True
+        self._sync_update_controls()
+        if manual:
+            self.update_status_var.set(f"현재 v{__version__} · 확인 중…")
+
+        def check_worker() -> None:
+            try:
+                release = check_for_update()
+                self._events.put(("update_check_result", (manual, release, None)))
+            except Exception as exc:
+                self._events.put(("update_check_result", (manual, None, str(exc))))
+
+        threading.Thread(target=check_worker, daemon=True).start()
+
+    def _handle_update_check(self, manual: bool, release: ReleaseInfo | None, error: str | None) -> None:
+        self._update_checking = False
+        self._sync_update_controls()
+        if error is not None:
+            # Startup check is best-effort: no dialog or error state on failure.
+            self.update_status_var.set(f"현재 v{__version__}" + (" · 확인 실패" if manual else ""))
+            if manual and not self._running:
+                messagebox.showwarning("업데이트 확인 실패", "네트워크 또는 GitHub 상태를 확인하세요. 기존 빌더는 그대로 사용할 수 있습니다.")
+            return
+        if release is None:
+            self._pending_release = None
+            self.update_status_var.set(f"현재 v{__version__} · 새 안정 버전 없음")
+            if manual and not self._running:
+                messagebox.showinfo("업데이트 확인", "새 안정 버전이 없습니다.")
+            return
+        self._last_update_release = release
+        self.update_status_var.set(f"현재 v{__version__} · 새 버전 v{release.version}")
+        if self._running or self._update_downloading:
+            if release.version not in self._offered_versions:
+                self._pending_release = release
+            return
+        if manual or release.version not in self._offered_versions:
+            self._offer_release(release)
+
+    def _offer_pending_release(self) -> None:
+        if self._running or self._update_downloading:
+            return
+        release, self._pending_release = self._pending_release, None
+        if release is not None and release.version not in self._offered_versions:
+            self._offer_release(release)
+
+    def _offer_release(self, release: ReleaseInfo) -> None:
+        if self._running or self._update_downloading:
+            if release.version not in self._offered_versions:
+                self._pending_release = release
+            return
+        # Consume before showing the modal, regardless of the user's answer.
+        self._pending_release = None
+        self._last_update_release = release
+        self._offered_versions.add(release.version)
+        notes = release.notes.strip()[:1200] or "변경 설명은 릴리스 페이지에서 확인할 수 있습니다."
+        info = f"현재 v{__version__} → 새 버전 v{release.version}\n\n{notes}\n\n"
+        if not can_auto_update():
+            if messagebox.askyesno("새 버전 안내", info + "현재 환경에서는 EXE 자동 교체를 지원하지 않습니다. 공식 릴리스 페이지를 열까요?", default=messagebox.NO):
+                webbrowser.open(release.release_url)
+            return
+        if not messagebox.askyesno("새 안정 버전", info +
+                "새 EXE와 SHA-256 목록을 다운로드해 검증할까요? 검증 후 교체 여부를 다시 확인합니다. "
+                "무서명 EXE는 Windows SmartScreen 경고가 나타날 수 있습니다.", default=messagebox.NO):
+            return
+        self._set_update_downloading(True)
+        self.update_status_var.set(f"v{release.version} 다운로드 및 SHA-256 검증 중…")
+
+        def download_worker() -> None:
+            try:
+                prepared = prepare_update(release)
+                self._events.put(("update_prepared", prepared))
+            except Exception as exc:
+                self._events.put(("update_error", str(exc)))
+
+        threading.Thread(target=download_worker, daemon=True).start()
+
+    def _set_update_downloading(self, active: bool) -> None:
+        self._update_downloading = active
+        if active:
+            self._cancel_validation()
+            self.build_btn.configure(state="disabled")
+        else:
+            self._update_applying = False
+            self._validate_g80_hint()
+        self._sync_update_controls()
+
+    def _handle_prepared_update(self, prepared: PreparedUpdate) -> None:
+        self.update_status_var.set("새 EXE SHA-256 검증 완료 · 교체 확인 대기")
+        if not messagebox.askyesno("다운로드 검증 완료",
+            "새 EXE의 SHA-256 및 크기 검증이 완료되었습니다. 기존 EXE를 백업하고 지금 종료·교체·재실행할까요? "
+            "실패하면 기존 파일은 보존됩니다.", default=messagebox.NO):
+            try:
+                discard_prepared_update(prepared)
+            except Exception as exc:
+                self.update_status_var.set(f"현재 v{__version__} · 임시 파일 정리 실패")
+                messagebox.showwarning("업데이트 취소", f"기존 EXE는 유지됩니다. 임시 파일을 실행하지 마세요.\n\n{exc}")
+            else:
+                self.update_status_var.set(f"현재 v{__version__} · 업데이트 취소")
+            finally:
+                self._set_update_downloading(False)
+            return
+        self._update_applying = True
+        self.update_status_var.set("교체 도우미 시작 확인 중…")
+
+        def apply_worker() -> None:
+            try:
+                log = launch_update_helper(prepared)
+                self._events.put(("update_helper_ready", log))
+            except Exception as exc:
+                error = f"{exc}\n검증된 임시 파일 보존: {prepared.staged_path}"
+                self._events.put(("update_error", error))
+
+        threading.Thread(target=apply_worker, daemon=True).start()
+
     def _poll_events(self) -> None:
         stages = ("공식 펌웨어 확인", "펌웨어 읽기", "패치 파일 생성",
                   "브리지 준비", "패키지 묶기", "최종 23개 파일 검증")
@@ -430,7 +580,25 @@ class BuilderApp(tk.Tk):
                 kind, payload = self._events.get_nowait()
             except queue.Empty:
                 break
-            if kind == "validation":
+            if kind == "update_check_result":
+                self._handle_update_check(*payload)
+            elif kind == "update_prepared":
+                self._handle_prepared_update(payload)
+            elif kind == "update_helper_ready":
+                self._cancel_validation()
+                self.destroy()
+                return
+            elif kind == "update_error":
+                self._set_update_downloading(False)
+                self.update_status_var.set(f"현재 v{__version__} · 업데이트 실패")
+                if self._last_update_release is not None:
+                    if messagebox.askyesno("업데이트 실패",
+                        f"기존 EXE는 유지됩니다.\n\n{payload}\n\n공식 릴리스 페이지를 열까요?",
+                        default=messagebox.NO):
+                        webbrowser.open(self._last_update_release.release_url)
+                else:
+                    messagebox.showerror("업데이트 실패", f"기존 EXE는 유지됩니다.\n\n{payload}")
+            elif kind == "validation":
                 self._apply_validation(*payload)
             elif kind == "progress":
                 pct, msg = payload
@@ -466,6 +634,9 @@ class BuilderApp(tk.Tk):
                     "공식 펌웨어 버전/다운로드 상태, 저장 공간, PC 경로를 확인하세요.\n"
                     "기존 완성 패키지는 그대로 유지됩니다. .building_ 임시 폴더가 남아 있으면 사용하지 마세요.\n\n"
                     f"상세 오류: {payload}")
+            # Result modals must have returned before offering a deferred update.
+            if kind in ("done", "publish_error", "error"):
+                self._offer_pending_release()
         self.after(100, self._poll_events)
 
 
