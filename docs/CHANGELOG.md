@@ -1,5 +1,9 @@
 # 변경 이력 (Changelog)
 
+## 미출시 — 1회성 순정 부팅 업데이트 (`DISABLE_GCS_ONCE`)
+
+- **1회성 마커 `DISABLE_GCS_ONCE` (`installer/recovery_guard_v1.sh`·`installer/install_gcs_v1.sh`·`installer/AppUpgrade`)**: 지속형 `DISABLE_GCS`·`UNINSTALL_GCS` 동작은 그대로 두고, `DISABLE_GCS` 다음 우선순위로 1회성 마커를 추가했습니다. 가드가 마커를 원자적으로 소모(`.done.<pid>` + `sync`)하고 딱 한 번 순정 부팅하므로 다음 부팅은 자동으로 G80으로 돌아갑니다. `/app`이 이미 마운트된 상태로 업데이트를 누르면 설치기는 `NEEDS_STOCK_REBOOT=1`·exit 10으로 구분하고, `AppUpgrade`는 주황 배너 `REBOOT TO STOCK FIRST`를 표시하며 안전 조건을 모두 만족할 때만 `DISABLE_GCS_ONCE`를 생성합니다. 구버전 가드(MD5 allowlist)는 Step 5에서 temp 복사·MD5·`dash -n`·`sync`·원자적 `mv`로 마이그레이션하고, 미확인 가드는 기존처럼 중단합니다. PC 마법사는 이미 패치된 SD 업데이트에서 `DISABLE_GCS_ONCE`를 기본 켜짐으로 제안하고 Step 3 추가 옵션·SD 마커 관리에서도 1회성/지속형을 구분해 직접 켜고 끌 수 있습니다. `MD5_APPUPGRADE_SH`·`MD5_RECOVERY_GUARD_SH` 및 v27.1.6/v27.1.7 prior 템플릿 갱신. Xvfb 스크린샷은 로컬 `xvfb` 부재로 생략(미검증 항목은 [문서](docs/ONE_SHOT_OTA_UPDATE.md) 참고)
+
 ## 미출시 — 정적 감사 후속 (B1·B2·B3·B4·B7·B9·B11)
 
 - **B1 `installer/boot_hook_v1.sh`**: `RESET_GCS_WATCHDOG` 마커를 처리한 뒤 `.done`으로 개명(이미 `.done`이 있으면 타임스탬프 부여)해 잔존 마커가 3-Strike 워치독을 영구 무력화하지 않도록 수정. `/navi`가 ro면 일시 `remount,rw` 후 반드시 `remount,ro` 복원

@@ -6,6 +6,12 @@
 PATH=/sbin:/usr/sbin:/bin:/usr/bin:/app/bin
 export PATH
 
+# Active recovery guard that understands the one-shot DISABLE_GCS_ONCE marker.
+# Keep in sync with installer/recovery_guard_v1.sh (install_gcs_v1.sh
+# MD5_RECOVERY_GUARD_SH is rendered from the same file).
+MD5_RECOVERY_GUARD_SH="d20fde66c8bee47fab66a5ebf0557cae"
+GUARD_ACTIVE="/usr_data/dh_gcs_recovery/boot_recovery.sh"
+
 if ! mkdir /tmp/dh_proj_entry.lock 2>/dev/null; then
     exit 0
 fi
@@ -52,7 +58,7 @@ def parse_status(raw):
         if not pct.isdigit() or len(pct) > 3:
             return None
         pct = int(pct)
-        if not 0 <= pct <= 100 or state not in ('run', 'ok', 'fail'):
+        if not 0 <= pct <= 100 or state not in ('run', 'ok', 'fail', 'stock'):
             return None
         if state != 'run' and pct != 100:
             return None
@@ -178,7 +184,7 @@ def show_banner(path, parent):
                 raise RuntimeError('color unavailable')
             return a.pixel
         dark, white, muted, track = [color(v) for v in (b'#14212B',b'#FFFFFF',b'#B8CDDA',b'#344957')]
-        accents = dict((k,color(v)) for k,v in [('run',b'#29B6F6'),('ok',b'#43D17A'),('fail',b'#F05252')])
+        accents = dict((k,color(v)) for k,v in [('run',b'#29B6F6'),('ok',b'#43D17A'),('fail',b'#F05252'),('stock',b'#FFA726')])
         win = x.XCreateSimpleWindow(d,root,(sw-w)//2, max(12,sh//9),w,h,0,white,dark)
         a = SetAttrs()
         a.override_redirect = 1
@@ -237,6 +243,8 @@ def show_banner(path, parent):
                 label(white,24,132,'Wait %02d seconds before turning off ignition.' % remaining(age))
             elif state == 'fail':
                 label(white,24,132,'Keep power on until the original update screen closes.')
+            elif state == 'stock':
+                label(white,24,132,'After restart, tap Update on the stock screen.')
             else:
                 label(muted,24,132,'Keep ignition on. Do not remove the SD card.')
             x.XSync(d,0)
@@ -461,6 +469,37 @@ retire_install_triggers() {
     echo "=== staging verified; AppUpgrade.installed and INSTALL_GCS_V1.done retained ===" >> "$LOGDIR/00_entry.log"
 }
 
+# One-shot stock reboot support (see installer/recovery_guard_v1.sh and
+# installer/install_gcs_v1.sh exit 10 / NEEDS_STOCK_REBOOT=1).
+sd_has_marker() {
+    # Same names the boot guard accepts, rooted on this SD card.
+    [ -e "$OUTBASE/$1" ] || [ -e "$OUTBASE/$1.txt" ] || [ -e "$OUTBASE/$1.TXT" ] ||
+        [ -e "$OUTBASE/$2" ] || [ -e "$OUTBASE/$2.txt" ]
+}
+guard_supports_once() {
+    [ -f "$GUARD_ACTIVE" ] && [ ! -L "$GUARD_ACTIVE" ] && [ -x "$GUARD_ACTIVE" ] || return 1
+    [ "$(md5sum "$GUARD_ACTIVE" 2>/dev/null | awk '{print $1}')" = "$MD5_RECOVERY_GUARD_SH" ] || return 1
+    grep -q 'DISABLE_GCS_ONCE' "$GUARD_ACTIVE" 2>/dev/null
+}
+once_marker_receipt_ok() {
+    # Only the packaged active entry and a verified INSTALL_GCS_V1 marker may
+    # request a stock reboot. Empty marker and "INSTALL_V1\n" are accepted.
+    [ -f "$OUTBASE/AppUpgrade" ] && [ ! -L "$OUTBASE/AppUpgrade" ] &&
+        [ -f "$OUTBASE/INSTALL_GCS_V1" ] && [ ! -L "$OUTBASE/INSTALL_GCS_V1" ] || return 1
+    receipt_md5=$(md5sum "$OUTBASE/INSTALL_GCS_V1" 2>/dev/null | awk '{print $1}') || return 1
+    [ -n "$receipt_md5" ] &&
+        { [ "$receipt_md5" = d41d8cd98f00b204e9800998ecf8427e ] ||
+          [ "$receipt_md5" = "$(printf 'INSTALL_V1\n' | md5sum | awk '{print $1}')" ]; }
+}
+write_once_marker() {
+    # Create-only empty marker, flushed to disk. Never overwrite user content.
+    [ "$(sd_mount_mode)" = rw ] || return 1
+    [ ! -e "$OUTBASE/DISABLE_GCS_ONCE" ] && [ ! -L "$OUTBASE/DISABLE_GCS_ONCE" ] || return 1
+    ( umask 077; set -C; : > "$OUTBASE/DISABLE_GCS_ONCE" ) || return 1
+    sync || return 1
+    [ -f "$OUTBASE/DISABLE_GCS_ONCE" ] && [ ! -L "$OUTBASE/DISABLE_GCS_ONCE" ]
+}
+
 # Hold AppUpgrade so stock AppSettings does not trigger premature reboot.
 # For install_v1, poll the installer: if it fails (non-zero exit) release after a short
 # pause (20s) instead of keeping the stock update screen frozen for the full 600s.
@@ -482,10 +521,47 @@ if [ "$MODE" = "install_v1" ]; then
     wait "$RUN_PID"
     RUN_RC=$?
     if [ "$RUN_RC" -ne 0 ]; then
-        echo "=== install failed (rc=$RUN_RC); short 20s wait ===" >> "$LOGDIR/00_entry.log" 2>&1
-        sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
-        progress_write '100|INSTALL FAILED|Check SD proj_logs/00_entry.log|fail' || true
-        sleep 20
+        if [ "$RUN_RC" = 10 ] && grep -Fxq "NEEDS_STOCK_REBOOT=1" "$RUNNER_LOG" 2>/dev/null; then
+            # /app was already mounted: installer staged nothing and both
+            # AppUpgrade and INSTALL_GCS_V1 stay armed for the stock boot.
+            once_detail="Add DISABLE_GCS to the SD card, reboot, then tap Update"
+            if sd_has_marker UNINSTALL_GCS uninstall_gcs; then
+                once_reason="UNINSTALL_GCS present; restore takes priority on next boot"
+                once_detail="UNINSTALL_GCS is on the SD card: reboot to start restore"
+            elif sd_has_marker DISABLE_GCS disable_gcs; then
+                if guard_supports_once; then
+                    once_reason="persistent DISABLE_GCS already present; no one-shot marker written"
+                    once_detail="DISABLE_GCS on SD: reboot, Update, then remove it and restart"
+                else
+                    once_reason="legacy guard and persistent DISABLE_GCS present"
+                    once_detail="Old guard: keep DISABLE_GCS, reboot, then tap Update"
+                fi
+            elif ! guard_supports_once; then
+                once_reason="active guard is not verified for DISABLE_GCS_ONCE; manual DISABLE_GCS required"
+                once_detail="Old guard: add DISABLE_GCS to SD, reboot, then tap Update"
+            elif ! once_marker_receipt_ok; then
+                once_reason="INSTALL_GCS_V1 receipt not verified; manual DISABLE_GCS required"
+            elif [ "$(sd_mount_mode)" != rw ]; then
+                once_reason="SD not confirmed writable; manual DISABLE_GCS required"
+            elif sd_has_marker DISABLE_GCS_ONCE disable_gcs_once; then
+                once_reason="DISABLE_GCS_ONCE already present; reboot once to stock"
+                once_detail="Reboot once, then tap Update again"
+            elif write_once_marker; then
+                once_reason="DISABLE_GCS_ONCE created; reboot once to stock"
+                once_detail="Reboot once, then tap Update again"
+            else
+                once_reason="could not write DISABLE_GCS_ONCE; manual DISABLE_GCS required"
+            fi
+            echo "=== stock reboot required (rc=$RUN_RC): $once_reason ===" >> "$LOGDIR/00_entry.log" 2>&1
+            sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
+            progress_write "100|REBOOT TO STOCK FIRST|$once_detail|stock" || true
+            sleep 20
+        else
+            echo "=== install failed (rc=$RUN_RC); short 20s wait ===" >> "$LOGDIR/00_entry.log" 2>&1
+            sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
+            progress_write '100|INSTALL FAILED|Check SD proj_logs/00_entry.log|fail' || true
+            sleep 20
+        fi
     else
         clean_ok=1
         retire_install_triggers || clean_ok=0

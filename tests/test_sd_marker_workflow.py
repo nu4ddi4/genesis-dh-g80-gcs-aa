@@ -56,6 +56,35 @@ class MarkerTests(unittest.TestCase):
         self.assertEqual(snap.states["DISABLE_GCS"], "inactive")
         self.assertEqual(set(p.name for p in self.root.glob("*") if p != self.xml), {"DISABLE_GCS.done", "DISABLE_GCS.other"})
 
+    def test_one_shot_marker_create_clear_and_done_copy_ignored(self):
+        snap = self.get()
+        self.assertEqual(snap.states["DISABLE_GCS_ONCE"], "inactive")
+        snap = w.set_sd_marker(snap, "DISABLE_GCS_ONCE", True)
+        self.assertEqual(snap.states["DISABLE_GCS_ONCE"], "active")
+        self.assertEqual((self.root / "DISABLE_GCS_ONCE").read_bytes(), b"")
+        (self.root / "DISABLE_GCS_ONCE.done.123").write_bytes(b"")
+        self.assertEqual(self.get().states["DISABLE_GCS_ONCE"], "active")
+        snap = w.set_sd_marker(self.get(), "DISABLE_GCS_ONCE", False)
+        self.assertEqual(snap.states["DISABLE_GCS_ONCE"], "inactive")
+        self.assertFalse((self.root / "DISABLE_GCS_ONCE").exists())
+        self.assertTrue((self.root / "DISABLE_GCS_ONCE.done.123").exists())
+        (self.root / "disable_gcs_once.txt").touch()
+        self.assertEqual(self.get().states["DISABLE_GCS_ONCE"], "active")
+        snap = w.set_sd_marker(self.get(), "DISABLE_GCS_ONCE", False)
+        self.assertFalse((self.root / "disable_gcs_once.txt").exists())
+        self.assertEqual(snap.states["DISABLE_GCS_ONCE"], "inactive")
+
+    def test_one_shot_directory_blocks_and_keeps_persistent_separate(self):
+        (self.root / "DISABLE_GCS").touch()
+        (self.root / "DISABLE_GCS_ONCE").mkdir()
+        snap = self.get()
+        self.assertEqual(snap.states["DISABLE_GCS"], "active")
+        self.assertEqual(snap.states["DISABLE_GCS_ONCE"], "blocked")
+        with self.assertRaises(ValueError):
+            w.set_sd_marker(snap, "DISABLE_GCS_ONCE", False)
+        self.assertTrue((self.root / "DISABLE_GCS_ONCE").is_dir())
+        self.assertTrue((self.root / "DISABLE_GCS").exists())
+
     def test_keep_only_canonical_casefold(self):
         (self.root / "KEEP_INSTALLER.txt").touch()
         snap = self.get()

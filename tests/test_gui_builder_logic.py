@@ -213,6 +213,37 @@ class GuiLogicTests(unittest.TestCase):
             thread.assert_not_called()
         self.assertFalse(a._sd_busy)
 
+    def test_sd_one_shot_marker_requires_consent_and_can_be_cleared(self):
+        a = self.app
+        original = self.sd_snapshot()
+        a._sd_snapshot = original
+        with patch.object(gui.messagebox, "askyesno", return_value=False) as ask, \
+             patch.object(gui, "set_sd_marker") as mutate, patch.object(gui.threading, "Thread") as thread:
+            a._change_sd_marker("DISABLE_GCS_ONCE", True)
+            self.assertEqual(ask.call_args.kwargs["default"], gui.messagebox.NO)
+            self.assertEqual(ask.call_args.args[0], "1회성 순정 부팅 요청")
+            mutate.assert_not_called()
+            thread.assert_not_called()
+        updated = self.sd_snapshot(DISABLE_GCS_ONCE="active")
+        a._events = queue.Queue()
+        def launch(*args, **kwargs):
+            kwargs["target"]()
+            return Mock()
+        with patch.object(gui.messagebox, "askyesno", return_value=True), \
+             patch.object(gui, "set_sd_marker", return_value=updated) as mutate, \
+             patch.object(gui.threading, "Thread", side_effect=launch):
+            a._change_sd_marker("DISABLE_GCS_ONCE", True)
+            mutate.assert_called_once_with(original, "DISABLE_GCS_ONCE", True)
+        self.assertEqual(a._events.get_nowait(), ("sd_job", (updated, None, "DISABLE_GCS_ONCE 생성")))
+        a._sd_busy = a._sd_writing = False
+        a._sd_snapshot = updated
+        with patch.object(gui.messagebox, "askyesno", return_value=True) as ask, \
+             patch.object(gui, "set_sd_marker", return_value=original) as mutate, \
+             patch.object(gui.threading, "Thread", side_effect=launch):
+            a._change_sd_marker("DISABLE_GCS_ONCE", False)
+            self.assertIn("DISABLE_GCS_ONCE", ask.call_args.args[1])
+            mutate.assert_called_once_with(updated, "DISABLE_GCS_ONCE", False)
+
     def test_sd_uninstall_passes_original_identity_after_consent(self):
         a = self.app
         original = self.sd_snapshot()

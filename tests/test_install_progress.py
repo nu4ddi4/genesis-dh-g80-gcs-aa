@@ -24,6 +24,16 @@ class ProgressTests(unittest.TestCase):
                     b'5|A|B|run|extra', b'10||B|run', b'10|A|\xff|run', b'10|A|B\tC|run', b'a'*513):
             self.assertIsNone(SCOPE['parse_status'](bad))
 
+    def test_stock_reboot_state_and_amber_accent(self):
+        status = b'100|REBOOT TO STOCK FIRST|Reboot once, then tap Update again|stock'
+        self.assertEqual(SCOPE['parse_status'](status),
+                         (100, 'REBOOT TO STOCK FIRST', 'Reboot once, then tap Update again', 'stock'))
+        for bad in (b'50|A|B|stock', b'100|A|B|amber', b'100|A|B|stock|extra',
+                    b'100|REBOOT TO STOCK FIRST|' + b'x' * 101 + b'|stock'):
+            self.assertIsNone(SCOPE['parse_status'](bad))
+        self.assertIn("('stock',b'#FFA726')", SOURCE)
+        self.assertIn("elif state == 'stock':", SOURCE)
+
     def test_countdown(self):
         self.assertEqual([SCOPE['remaining'](age) for age in (0, 30, 59.9, 60, 200)], [60, 30, 1, 0, 0])
 

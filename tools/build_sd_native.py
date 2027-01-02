@@ -366,7 +366,8 @@ def render_install_scripts(
         "  (patch default: 190, OEM stock: 240, wide Coolwalk: 160).\n"
         "\n"
         "Emergency recovery (empty file on SD card root):\n"
-        "  - DISABLE_GCS   : Temporarily boot pure stock DH\n"
+        "  - DISABLE_GCS   : Temporarily boot pure stock DH (persistent until removed)\n"
+        "  - DISABLE_GCS_ONCE : Boot pure stock once; marker consumed automatically\n"
         "  - UNINSTALL_GCS : Restore factory startup; keep recovery evidence\n"
         "  - GCS_DIAG      : Save cold-boot diagnostic snapshot to proj_logs/\n",
         encoding="utf-8",
