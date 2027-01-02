@@ -12,123 +12,23 @@ klog() {
     echo "dh_gcs_v1: $1" > /dev/kmsg 2>/dev/null || true
 }
 
-# Helper: check marker file on /navi (handles Windows .txt / case variations on vfat)
-has_navi_marker() {
-    m="$1"
-    ml="$2"
-    [ -e "/navi/$m" ] || [ -e "/navi/${m}.txt" ] || [ -e "/navi/${m}.TXT" ] || \
-    [ -e "/navi/$ml" ] || [ -e "/navi/${ml}.txt" ]
-}
+# Only the independent guard may select this generation. A legacy hook that
+# still calls this file directly must leave the head unit stock.
+[ "${GCS_RECOVERY_ACTIVE:-}" = 1 ] || exit 0
 
-# 0. Atomic pending upgrade swap (if v1.x re-installed while /app was already mounted)
-if [ -d "${OV}_new" ] && [ -f "${OV}_new/.ready_v1" ]; then
-    klog "Applying pending atomic overlay swap..."
-    rm -rf "${OV}_old" 2>/dev/null || true
-    if mv "$OV" "${OV}_old" 2>/dev/null && mv "${OV}_new" "$OV" 2>/dev/null; then
-        rm -rf "${OV}_old" 2>/dev/null || true
-        sync
-        if [ -x "$OV/boot_hook.sh" ]; then
-            exec /bin/sh "$OV/boot_hook.sh"
-        fi
-    else
-        klog "Atomic swap failed; keeping existing overlay"
-        [ ! -d "$OV" ] && [ -d "${OV}_old" ] && mv "${OV}_old" "$OV" 2>/dev/null || true
-    fi
-fi
-
-# 1. SAFETY LAYER 1: Emergency 1-Click Factory Uninstall via SD card marker
-if has_navi_marker "UNINSTALL_GCS" "uninstall_gcs"; then
-    klog "UNINSTALL_GCS detected! Restoring 100% factory stock DH..."
-    mount -n -o remount,rw / 2>/dev/null || mount -o remount,rw / 2>/dev/null || true
-    if [ -s /etc/rc.d/rc.sysinit.dh_orig ] && /bin/dash -n /etc/rc.d/rc.sysinit.dh_orig 2>/dev/null; then
-        if cp -pf /etc/rc.d/rc.sysinit.dh_orig /etc/rc.d/rc.sysinit.tmp 2>/dev/null && \
-           chmod 755 /etc/rc.d/rc.sysinit.tmp 2>/dev/null && \
-           mv /etc/rc.d/rc.sysinit.tmp /etc/rc.d/rc.sysinit 2>/dev/null; then
-            rm -f /etc/rc.d/rc.sysinit.dh_orig 2>/dev/null || true
-            klog "Restored /etc/rc.d/rc.sysinit from .dh_orig successfully"
-        fi
-    else
-        grep -v "dh_gcs_v1" /etc/rc.d/rc.sysinit > /tmp/rc.sysinit.clean 2>/dev/null || true
-        if [ -s /tmp/rc.sysinit.clean ] && /bin/dash -n /tmp/rc.sysinit.clean 2>/dev/null; then
-            cp -f /tmp/rc.sysinit.clean /etc/rc.d/rc.sysinit.tmp 2>/dev/null && \
-            chmod 755 /etc/rc.d/rc.sysinit.tmp 2>/dev/null && \
-            mv /etc/rc.d/rc.sysinit.tmp /etc/rc.d/rc.sysinit 2>/dev/null || true
-        fi
-        rm -f /tmp/rc.sysinit.clean 2>/dev/null || true
-    fi
-    sync
-    mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true
-
-    rm -rf "$OV" "${OV}_new" "${OV}_old" 2>/dev/null || true
-    sync
-
-    if mount -n -o remount,rw /navi 2>/dev/null || mount -o remount,rw /navi 2>/dev/null; then
-        echo "DH G80 GCS Release v1.1 uninstalled cleanly at $(date)" > /navi/UNINSTALL_GCS_DONE.txt 2>/dev/null || true
-        for uf in /navi/UNINSTALL_GCS /navi/UNINSTALL_GCS.txt /navi/UNINSTALL_GCS.TXT /navi/uninstall_gcs /navi/uninstall_gcs.txt; do
-            [ -e "$uf" ] && mv "$uf" "${uf}.done" 2>/dev/null || true
-        done
-        sync
-        mount -n -o remount,ro /navi 2>/dev/null || mount -o remount,ro /navi 2>/dev/null || true
-    fi
-    exit 0
-fi
-
-# 2. SAFETY LAYER 2: Temporary Disable Switch (boots 100% pure stock DH — ideal for sibling dev!)
-if has_navi_marker "DISABLE_GCS" "disable_gcs"; then
-    klog "DISABLE_GCS detected! Skipping overlay and booting pure stock DH."
-    echo "0" > "$OV/.boot_fail_count" 2>/dev/null || true
-    exit 0
-fi
-
-if has_navi_marker "RESET_GCS_WATCHDOG" "reset_gcs_watchdog"; then
-    echo "0" > "$OV/.boot_fail_count" 2>/dev/null || true
-    sync
-    klog "RESET_GCS_WATCHDOG detected; watchdog counter reset to 0."
-
-    # One-shot: retire the marker once it has been honoured so a file left on the SD card
-    # cannot keep the 3-strike watchdog disabled on every later boot.
-    # /navi (vfat SD) is normally mounted read-only: remount rw only for the rename, always restore ro.
-    if mount -n -o remount,rw /navi 2>/dev/null || mount -o remount,rw /navi 2>/dev/null; then
-        RST_TS=$(date +%Y%m%d_%H%M%S 2>/dev/null)
-        [ -n "$RST_TS" ] || RST_TS="$$"
-        for rf in /navi/RESET_GCS_WATCHDOG /navi/RESET_GCS_WATCHDOG.txt /navi/RESET_GCS_WATCHDOG.TXT /navi/reset_gcs_watchdog /navi/reset_gcs_watchdog.txt; do
-            [ -e "$rf" ] || continue
-            RF_DST="${rf}.done"
-            if [ -e "$RF_DST" ]; then
-                RF_DST="${RF_DST}.${RST_TS}"
-            fi
-            if [ -e "$RF_DST" ]; then
-                RF_DST="${RF_DST}.$$"
-            fi
-            if ! mv "$rf" "$RF_DST" 2>/dev/null; then
-                rm -f "$rf" 2>/dev/null || true
-            fi
-        done
-        sync
-        mount -n -o remount,ro /navi 2>/dev/null || mount -o remount,ro /navi 2>/dev/null || true
-        klog "RESET_GCS_WATCHDOG retired (.done) and /navi remounted read-only."
-    else
-        klog "WARNING: /navi remount rw failed; RESET_GCS_WATCHDOG left in place (will reset again next boot)."
-    fi
-fi
-
-# 3. SAFETY LAYER 3: 3-Strike Automatic Boot-Loop Watchdog
-FAIL_CNT=0
-if [ -f "$OV/.boot_fail_count" ]; then
-    FAIL_CNT=$(cat "$OV/.boot_fail_count" 2>/dev/null)
-    case "$FAIL_CNT" in
-        ''|*[!0-9]*) FAIL_CNT=0 ;;
-    esac
-fi
-
+# Three-strike watchdog: malformed or unwritable state is NOT healthy.
+FAIL_CNT=$(cat "$OV/.boot_fail_count" 2>/dev/null) || exit 1
+case "$FAIL_CNT" in 0|1|2|3) ;; *) klog "Invalid watchdog state"; exit 1 ;; esac
 if [ "$FAIL_CNT" -ge 3 ]; then
-    klog "WATCHDOG TRIPPED ($FAIL_CNT consecutive boot failures)! Booting pure stock DH."
-    exit 0
+    klog "WATCHDOG TRIPPED ($FAIL_CNT consecutive boot failures); stock requested."
+    exit 1
 fi
-
 FAIL_CNT=$((FAIL_CNT + 1))
-echo "$FAIL_CNT" > "$OV/.boot_fail_count" 2>/dev/null || true
-sync
+printf '%s\n' "$FAIL_CNT" > "$OV/.boot_fail_count.tmp" && sync &&
+    mv -f "$OV/.boot_fail_count.tmp" "$OV/.boot_fail_count" && sync || {
+    klog "Cannot persist watchdog counter; stock requested."
+    exit 1
+}
 
 # 4. Pre-mount integrity check
 if [ ! -f "$OV/.ready_v1" ] || \
@@ -140,8 +40,8 @@ if [ ! -f "$OV/.ready_v1" ] || \
    [ ! -f "$OV/app/lib/libaa_hud_bridge.so" ] || \
    [ ! -f "$OV/app/lib/libnavi_tbt_guard.so" ] || \
    [ ! -x "$OV/usr_sbin/dhavn_wm" ]; then
-    klog "Overlay incomplete or missing critical binaries; booting pure stock DH."
-    exit 0
+    klog "Overlay incomplete or missing critical binaries; stock requested."
+    exit 1
 fi
 
 # 5. Reset RAM cross-process state files (/tmp) for librpmclient_v18.so & v46 HUD/iPod bridge
@@ -154,62 +54,66 @@ for ff in /tmp/aa_nav_active /tmp/oem_searching; do
     chmod 666 "$ff" 2>/dev/null || true
 done
 
-# 6. Apply mount --bind overlays BEFORE uxlaunch / Xorg / UI starts!
-if ! grep -q " /app " /proc/mounts 2>/dev/null; then
-    mount --bind "$OV/app" /app 2>/dev/null || {
-        klog "FATAL: mount --bind /app failed; aborting overlay!"
-        exit 0
-    }
-fi
+# 6. Mount as a single activation transaction. Never touch pre-existing
+# mount points. On failure unwind only the mounts created in this boot.
+MOUNTS=""
+is_mounted() { awk -v p="$1" '$2 == p { found=1 } END { exit !found }' /proc/mounts; }
+rollback_mounts() {
+    for dst in $MOUNTS; do
+        if ! umount "$dst" 2>/dev/null; then
+            klog "FATAL: could not unwind $dst; next boot must use stock."
+        fi
+    done
+}
+mount_required() {
+    src=$1 dst=$2
+    if [ ! -e "$src" ] || [ ! -e "$dst" ] || is_mounted "$dst"; then
+        klog "Required mount missing or already occupied: $dst"
+        return 1
+    fi
+    if ! mount --bind "$src" "$dst" 2>/dev/null; then
+        klog "Required mount failed: $dst"
+        return 1
+    fi
+    MOUNTS="$dst $MOUNTS"
+    is_mounted "$dst"
+}
+mount_or_abort() {
+    mount_required "$1" "$2" || { rollback_mounts; exit 1; }
+}
 
-if [ -x "$OV/usr_sbin/dhavn_wm" ] && [ -f /usr/sbin/dhavn_wm ]; then
-    grep -q " /usr/sbin/dhavn_wm " /proc/mounts 2>/dev/null || \
-        mount --bind "$OV/usr_sbin/dhavn_wm" /usr/sbin/dhavn_wm 2>/dev/null || true
-fi
-
-if [ -d /usr/lib/alsa-lib ] && [ -d "$OV/g80_src/alsa_lib/alsa-lib" ]; then
-    grep -q " /usr/lib/alsa-lib " /proc/mounts 2>/dev/null || \
-        mount --bind "$OV/g80_src/alsa_lib/alsa-lib" /usr/lib/alsa-lib 2>/dev/null || true
-fi
-
-if [ -d /usr/lib/qt4/imports ] && [ -d "$OV/qt4_imports" ]; then
-    grep -q " /usr/lib/qt4/imports " /proc/mounts 2>/dev/null || \
-        mount --bind "$OV/qt4_imports" /usr/lib/qt4/imports 2>/dev/null || true
-fi
-
-if [ -f /usr/lib/libqmlstatusbarplugin.so ] && [ -f "$OV/extra_libs/libqmlstatusbarplugin.so" ]; then
-    grep -q " /usr/lib/libqmlstatusbarplugin.so " /proc/mounts 2>/dev/null || \
-        mount --bind "$OV/extra_libs/libqmlstatusbarplugin.so" /usr/lib/libqmlstatusbarplugin.so 2>/dev/null || true
-fi
-
+mount_or_abort "$OV/app" /app
+mount_or_abort "$OV/usr_sbin/dhavn_wm" /usr/sbin/dhavn_wm
+# Optional pairs remain optional on factory variants, but an attempted
+# bind is never allowed to fail silently.
+for dst in /usr/lib/alsa-lib /usr/lib/qt4/imports /usr/lib/libqmlstatusbarplugin.so; do
+    case "$dst" in
+        /usr/lib/alsa-lib) src="$OV/g80_src/alsa_lib/alsa-lib" ;;
+        /usr/lib/qt4/imports) src="$OV/qt4_imports" ;;
+        *) src="$OV/extra_libs/libqmlstatusbarplugin.so" ;;
+    esac
+    if [ -e "$dst" ]; then mount_or_abort "$src" "$dst"; fi
+done
 for ef in version.txt asound.conf nsswitch.conf .lge.upgrade.xml; do
-    if [ -f "/etc/$ef" ] && [ -f "$OV/g80_src/etc/$ef" ]; then
-        grep -q " /etc/$ef " /proc/mounts 2>/dev/null || \
-            mount --bind "$OV/g80_src/etc/$ef" "/etc/$ef" 2>/dev/null || true
+    if [ -f "/etc/$ef" ]; then
+        mount_or_abort "$OV/g80_src/etc/$ef" "/etc/$ef"
     fi
 done
-
-# Unfreeze BIOS framebuffer on Xorg start (FreezeFB=0) so AppStandBy immediately shows G80 2018 GCS boot logo!
 if [ -s "$OV/g80_src/etc/xorg.conf.gcs" ] && [ -s "$OV/g80_src/etc/xorg.conf.path" ]; then
     XORG_DST=$(cat "$OV/g80_src/etc/xorg.conf.path" 2>/dev/null)
-    if [ -n "$XORG_DST" ] && [ -f "$XORG_DST" ]; then
-        grep -q " $XORG_DST " /proc/mounts 2>/dev/null || \
-            mount --bind "$OV/g80_src/etc/xorg.conf.gcs" "$XORG_DST" 2>/dev/null || true
-    fi
+    case "$XORG_DST" in
+        /etc/X11/xorg.conf.d/xorg.conf|/etc/X11/xorg.conf)
+            mount_or_abort "$OV/g80_src/etc/xorg.conf.gcs" "$XORG_DST" ;;
+        *) klog "Unexpected Xorg path"; rollback_mounts; exit 1 ;;
+    esac
 fi
-
-# Build exact ld.so.cache ONCE after /app is bind-mounted (reused in 0ms on subsequent boots)
 if [ ! -f "$OV/.ldcache_v1_ok" ] || [ ! -s "$OV/ld.so.cache" ]; then
-    ldconfig -f "$OV/ld.so.conf.ov" -C "$OV/ld.so.cache" 2>/dev/null || true
-    if [ -s "$OV/ld.so.cache" ]; then
-        echo "ok" > "$OV/.ldcache_v1_ok" 2>/dev/null || true
-        sync
+    if ! ldconfig -f "$OV/ld.so.conf.ov" -C "$OV/ld.so.cache" 2>/dev/null ||
+        [ ! -s "$OV/ld.so.cache" ] || ! printf '%s\n' ok > "$OV/.ldcache_v1_ok" || ! sync; then
+        klog "Linker cache creation failed"; rollback_mounts; exit 1
     fi
 fi
-if [ -s "$OV/ld.so.cache" ]; then
-    grep -q " /etc/ld.so.cache " /proc/mounts 2>/dev/null || \
-        mount --bind "$OV/ld.so.cache" /etc/ld.so.cache 2>/dev/null || true
-fi
+mount_or_abort "$OV/ld.so.cache" /etc/ld.so.cache
 
 mkdir -p /app/data/uish 2>/dev/null || true
 chown meego:meego /app/data/uish 2>/dev/null || true
@@ -470,7 +374,9 @@ if [ -x "$OV/post_boot.sh" ]; then
     else
         /bin/sh "$OV/post_boot.sh" </dev/null >/dev/null 2>&1 &
     fi
+else
+    klog "Post-boot helper missing"; rollback_mounts; exit 1
 fi
 
-klog "Overlay v1.1 mounted cleanly (attempt $FAIL_CNT); handing off to uxlaunch."
+klog "Overlay mounted (attempt $FAIL_CNT); handing off to uxlaunch."
 exit 0
