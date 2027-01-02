@@ -24,7 +24,9 @@ import uuid
 
 from builder_workflow import _firmware_or_card, _is_removable
 
-__version__ = "1.2.3"
+# Fork CalVer (YY.M.N), independent of the upstream source version.
+__version__ = "27.1.1"
+UPSTREAM_BASE = "emrdole-kr v1.2.3"
 REPOSITORY = "nu4ddi4/genesis-dh-g80-gcs-aa"
 RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"
 LATEST_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
@@ -310,7 +312,7 @@ def _download_verified_exe(release: ReleaseInfo, staging: Path, digest: str) -> 
 
 
 def can_auto_update() -> bool:
-    return os.name == "nt" and bool(getattr(sys, "frozen", False)) and Path(sys.executable).suffix.lower() == ".exe"
+    return os.name == "nt" and bool(getattr(sys, "frozen", False)) and Path(sys.executable).name == EXE_NAME
 
 
 def _current_target() -> Path:
@@ -318,12 +320,12 @@ def _current_target() -> Path:
         raise UpdateError("Windows EXE 실행에서만 자동 교체를 지원합니다.")
     try:
         target = Path(sys.executable).resolve(strict=True)
-        if not target.is_file():
+        if target.name != EXE_NAME or not _regular(Path(sys.executable)):
             raise OSError("EXE missing")
-        if _is_removable(target.parent) or any(
+        if not _is_fixed_drive(target.parent) or _is_removable(target.parent) or any(
             _firmware_or_card(folder) for folder in (target.parent, *target.parent.parents)
         ):
-            raise UpdateError("SD, 펌웨어 또는 설치 패키지 폴더에서는 EXE 자동 교체를 지원하지 않습니다. PC 폴더에서 실행하세요.")
+            raise UpdateError("SD, 네트워크 드라이브, 펌웨어 또는 설치 패키지 폴더에서는 EXE 자동 교체를 지원하지 않습니다. PC의 고정 드라이브에서 실행하세요.")
         return target
     except OSError as exc:
         raise UpdateError("현재 EXE 경로를 확인하지 못했습니다.") from exc
@@ -350,8 +352,8 @@ def prepare_update(release: ReleaseInfo) -> PreparedUpdate:
     target = _current_target()
     _validate_release_info(release)
     try:
-        # New file plus two independently retained copies of the previous EXE.
-        if shutil.disk_usage(target.parent).free < release.exe_size + 3 * target.stat().st_size + 1024 * 1024:
+        # Staged, helper and replacement copies plus space for rollback.
+        if shutil.disk_usage(target.parent).free < 3 * release.exe_size + 3 * target.stat().st_size + 1024 * 1024:
             raise UpdateError("업데이트 및 백업을 위한 디스크 공간이 부족합니다.")
         old_hash = _sha256_file(target)
     except OSError as exc:
@@ -383,7 +385,7 @@ def _check_prepared(prepared: PreparedUpdate) -> None:
             or not HEX_256.fullmatch(prepared.old_sha256)
             or not HEX_256.fullmatch(prepared.new_sha256)
             or not MIN_EXE_BYTES <= prepared.new_size <= MAX_EXE_BYTES
-            or prepared.staged_path.is_symlink()
+            or not _regular(prepared.staged_path)
             or prepared.staged_path.stat().st_size != prepared.new_size
             or _sha256_file(prepared.staged_path) != prepared.new_sha256
             or _sha256_file(target) != prepared.old_sha256
@@ -393,200 +395,439 @@ def _check_prepared(prepared: PreparedUpdate) -> None:
         raise UpdateError("교체 전 파일 확인에 실패했습니다.") from exc
 
 
-# Local-only helper, bundled as Python text rather than a separately fetched
-# script. No elevation and no execution-policy override. File.Replace uses
-# same-volume atomic replacement; the independent verified backup remains even
-# if restoring the original path fails (e.g. a second disk error).
-_HELPER = r'''
-param(
-    [Parameter(Mandatory=$true)][int]$ParentPid,
-    [Parameter(Mandatory=$true)][string]$Target,
-    [Parameter(Mandatory=$true)][string]$Staged,
-    [Parameter(Mandatory=$true)][string]$OldHash,
-    [Parameter(Mandatory=$true)][string]$NewHash,
-    [Parameter(Mandatory=$true)][string]$Ready,
-    [Parameter(Mandatory=$true)][string]$Go,
-    [Parameter(Mandatory=$true)][string]$Backup,
-    [Parameter(Mandatory=$true)][string]$AtomicBackup,
-    [Parameter(Mandatory=$true)][string]$RestoreTemp,
-    [Parameter(Mandatory=$true)][string]$FailedNew
-)
-$ErrorActionPreference = 'Stop'
-function Hash([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
-function MatchHash([string]$Path, [string]$Expected) {
-    try { return ((Test-Path -LiteralPath $Path -PathType Leaf) -and ((Hash $Path) -eq $Expected)) }
-    catch { return $false }
-}
-function RestoreOld {
-    if (MatchHash $Target $OldHash) { return }
-    if (-not (MatchHash $Backup $OldHash)) { throw "Verified backup unavailable: $Backup" }
-    for ($attempt = 0; $attempt -lt 40; $attempt++) {
-        if (MatchHash $Target $OldHash) { return }
-        if (-not (Test-Path -LiteralPath $RestoreTemp)) {
-            [IO.File]::Copy($Backup, $RestoreTemp, $false)
-        }
-        if (-not (MatchHash $RestoreTemp $OldHash)) { throw "Restoration copy invalid: $RestoreTemp" }
-        try {
-            if (Test-Path -LiteralPath $Target -PathType Leaf) {
-                if (Test-Path -LiteralPath $FailedNew) { throw "Failed new output path occupied" }
-                [IO.File]::Replace($RestoreTemp, $Target, $FailedNew, $false)
-            } else {
-                [IO.File]::Move($RestoreTemp, $Target)
-            }
-            if (-not (MatchHash $Target $OldHash)) { throw "Restore verification failed: $Backup" }
-            return
-        } catch {
-            if (MatchHash $Target $OldHash) { return }
-            if ($attempt -eq 39 -or (Test-Path -LiteralPath $FailedNew)) { throw }
-            Start-Sleep -Milliseconds 250
-        }
-    }
-}
-function StartBuilder {
-    $env:PYINSTALLER_RESET_ENVIRONMENT = '1'
-    $process = Start-Process -FilePath $Target -WorkingDirectory ([IO.Path]::GetDirectoryName($Target)) -PassThru
-    if ($process.WaitForExit(1500) -and ($process.ExitCode -ne 0)) { throw "Builder restart failed: $($process.ExitCode)" }
-}
-$replaceAttempted = $false
-$parentExited = $false
-$handoffCommitted = $false
-try {
-    $folder = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Target))
-    foreach ($path in @($Staged, $Ready, $Go, ($Go + '.tmp'), $Backup, $AtomicBackup, $RestoreTemp, $FailedNew)) {
-        if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($path)) -ne $folder) {
-            throw "Paths must be in the same directory"
-        }
-    }
-    if (($OldHash -notmatch '^[0-9a-f]{64}$') -or ($NewHash -notmatch '^[0-9a-f]{64}$')) {
-        throw "Invalid hash parameters"
-    }
-    if ([IO.Path]::GetFileName($Staged) -notmatch '^\.GenesisDH-update-[0-9a-f]{32}\.pending$') {
-        throw "Invalid staged filename"
-    }
-    foreach ($path in @($Ready, $Go, ($Go + '.tmp'), $Backup, $AtomicBackup, $RestoreTemp, $FailedNew)) {
-        if (Test-Path -LiteralPath $path) { throw "Update path already exists: $path" }
-    }
-    if (-not (MatchHash $Target $OldHash) -or -not (MatchHash $Staged $NewHash)) {
-        throw "Files changed before helper handshake"
-    }
-    $parent = Get-Process -Id $ParentPid -ErrorAction Stop
-    [IO.File]::WriteAllText($Ready, 'ready')
-    if (-not $parent.WaitForExit(120000)) { throw "Builder did not exit; update canceled" }
-    $parentExited = $true
-    if (-not (Test-Path -LiteralPath $Go -PathType Leaf) -or [IO.File]::ReadAllText($Go) -ne 'go') {
-        throw "Update handoff was not committed; replacement canceled"
-    }
-    $handoffCommitted = $true
-    if (-not (MatchHash $Target $OldHash) -or -not (MatchHash $Staged $NewHash)) { throw "Files changed before replacement" }
 
-    # Preserve a separate verified backup before the first atomic replacement.
-    [IO.File]::Copy($Target, $Backup, $false)
-    if (-not (MatchHash $Backup $OldHash)) { throw "Backup verification failed: $Backup" }
-    for ($attempt = 0; $attempt -lt 40; $attempt++) {
-        if (-not (MatchHash $Target $OldHash) -or -not (MatchHash $Staged $NewHash)) {
-            throw "Files changed during replacement retry"
-        }
-        if (Test-Path -LiteralPath $AtomicBackup) { throw "Atomic backup path occupied: $AtomicBackup" }
-        $replaceAttempted = $true
-        try {
-            [IO.File]::Replace($Staged, $Target, $AtomicBackup, $false)
-            break
-        } catch {
-            if ($attempt -eq 39 -or -not (MatchHash $Target $OldHash) -or -not (Test-Path -LiteralPath $Staged -PathType Leaf) -or (Test-Path -LiteralPath $AtomicBackup)) { throw }
-            Start-Sleep -Milliseconds 250
-        }
-    }
-    if (-not (MatchHash $Target $NewHash) -or -not (MatchHash $Backup $OldHash)) {
-        throw "Replacement did not verify"
-    }
-    StartBuilder
-    # Commit point: no recovery path removes handshake or backup files.
-    foreach ($marker in @($Ready, $Go, ($Go + '.tmp'))) {
-        try {
-            if (Test-Path -LiteralPath $marker -PathType Leaf) {
-                Remove-Item -LiteralPath $marker -ErrorAction Stop
-            }
-        } catch { Write-Output "Handshake marker cleanup failed: $marker : $_" }
-    }
-    Write-Output "Update complete; previous EXE retained at $Backup"
-    exit 0
-} catch {
-    Write-Output "Update failed: $_"
-    if ($replaceAttempted) {
-        try { RestoreOld; Write-Output "Previous EXE restored: $Target" }
-        catch { Write-Output "Restore failed: $_ ; verified backup (if available): $Backup" }
-    }
-    if ($parentExited -and $handoffCommitted -and (MatchHash $Target $OldHash)) {
-        try { StartBuilder } catch { Write-Output "Please start the previous EXE manually: $Target" }
-    }
-    Write-Output "Backup: $Backup ; atomic backup: $AtomicBackup ; staged: $Staged"
-    exit 1
-}
-'''
+# The downloaded executable is copied to a distinct helper image. The helper
+# never replaces itself or the verified staged file; all paths are derived
+# from one token and the running helper's directory.
+_TOKEN = re.compile(r"[0-9a-f]{32}")
+_PENDING = re.compile(r"\.GenesisDH-update-[0-9a-f]{32}\.pending")
+_RETRY_COUNT = 40
+_RETRY_SECONDS = 0.25
+_PARENT_WAIT_MS = 120_000
 
 
-def launch_update_helper(prepared: PreparedUpdate) -> Path:
-    """Start and handshake with helper, then caller must immediately exit GUI.
-
-    Returns unique log path. On policy/security/handshake failure this raises
-    UpdateError while the original EXE remains running; no replacement occurs.
-    """
-    _check_prepared(prepared)
-    target = prepared.target_path
-    token = uuid.uuid4().hex
-    stem = target.parent / f".GenesisDH-update-{token}"
-    path = lambda suffix: Path(str(stem) + suffix)
-    helper = path(".ps1")
-    ready = path(".ready")
-    go = path(".go")
-    go_temp = path(".go.tmp")
-    log = path(".log")
-    backup = path(".previous.exe")
-    atomic_backup = path(".atomic-backup.exe")
-    restore_temp = path(".restore.tmp")
-    failed_new = path(".failed-new.exe")
-    proc = None
+def _regular(path: Path) -> bool:
+    import stat
     try:
-        with helper.open("x", encoding="utf-8-sig") as output:
-            output.write(_HELPER)
-        system_root = os.environ.get("SystemRoot")
-        if not system_root:
-            raise OSError("SystemRoot unavailable")
-        powershell = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-        if not powershell.is_file():
-            raise OSError("Windows PowerShell unavailable")
-        args = [str(powershell), "-NoProfile", "-NonInteractive", "-File", str(helper),
-                "-ParentPid", str(os.getpid()), "-Target", str(target),
-                "-Staged", str(prepared.staged_path), "-OldHash", prepared.old_sha256,
-                "-NewHash", prepared.new_sha256, "-Ready", str(ready), "-Go", str(go),
-                "-Backup", str(backup), "-AtomicBackup", str(atomic_backup),
-                "-RestoreTemp", str(restore_temp), "-FailedNew", str(failed_new)]
-        with log.open("xb") as output:
-            proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output,
-                                    stderr=subprocess.STDOUT, cwd=target.parent,
-                                    creationflags=subprocess.CREATE_NO_WINDOW)
-        deadline = time.monotonic() + 10
+        info = path.lstat()
+        return stat.S_ISREG(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return False
+
+
+def _matches(path: Path, digest: str, size: int | None = None) -> bool:
+    try:
+        return _regular(path) and (size is None or path.stat().st_size == size) and _sha256_file(path) == digest
+    except OSError:
+        return False
+
+
+def _copy_exclusive(source: Path, destination: Path) -> None:
+    with source.open("rb") as inp, destination.open("xb") as out:
+        shutil.copyfileobj(inp, out, CHUNK_SIZE)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _write_exclusive(path: Path, text: str) -> None:
+    with path.open("x", encoding="utf-8") as out:
+        out.write(text)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _marker(path: Path, token: str, kind: str) -> bool:
+    try:
+        return _regular(path) and path.stat().st_size <= 80 and path.read_text(encoding="ascii") == f"{kind}:{token}"
+    except (OSError, UnicodeError):
+        return False
+
+
+@dataclass(frozen=True)
+class _Handoff:
+    folder: Path
+    token: str
+
+    def path(self, suffix: str) -> Path:
+        return self.folder / f".GenesisDH-update-{self.token}{suffix}"
+
+    @property
+    def target(self) -> Path:
+        return self.folder / EXE_NAME
+
+
+def _kernel32():
+    import ctypes
+    return ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+def _is_fixed_drive(folder: Path) -> bool:
+    if os.name != "nt":
+        return True  # headless unit tests; real entry points require Windows
+    import ctypes
+    from ctypes import wintypes
+    api = _kernel32().GetDriveTypeW
+    api.argtypes = [wintypes.LPCWSTR]
+    api.restype = wintypes.UINT
+    return bool(folder.anchor) and api(str(folder.anchor)) == 3  # DRIVE_FIXED
+
+
+class _UpdateLock:
+    """One native transaction per target, including across Windows sessions."""
+    def __init__(self, target: Path):
+        import ctypes
+        from ctypes import wintypes
+        self._k = _kernel32()
+        self._k.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        self._k.CreateMutexW.restype = wintypes.HANDLE
+        self._k.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._k.CloseHandle.restype = wintypes.BOOL
+        self._k.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        self._k.ReleaseMutex.restype = wintypes.BOOL
+        key = hashlib.sha256(os.path.normcase(str(target)).encode("utf-8")).hexdigest()
+        ctypes.set_last_error(0)
+        self._handle = self._k.CreateMutexW(None, True, "Global\\GenesisDHUpdate-" + key)
+        error = ctypes.get_last_error()
+        if not self._handle:
+            raise ctypes.WinError(error)
+        if error == 183:  # ERROR_ALREADY_EXISTS, not owned by this helper
+            self._k.CloseHandle(self._handle)
+            raise UpdateError("Another update helper is active")
+
+    def close(self) -> None:
+        self._k.ReleaseMutex(self._handle)
+        self._k.CloseHandle(self._handle)
+
+
+class _ParentProcess:
+    """Hold the exact process handle, with image and birth-time checks."""
+    def __init__(self, pid: int):
+        import ctypes
+        from ctypes import wintypes
+        self._ctypes = ctypes
+        self._k = _kernel32()
+        self._k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self._k.OpenProcess.restype = wintypes.HANDLE
+        self._k.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._k.CloseHandle.restype = wintypes.BOOL
+        self._k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self._k.WaitForSingleObject.restype = wintypes.DWORD
+        self._k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        self._k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        self._k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        self._k.GetProcessTimes.restype = wintypes.BOOL
+        self._handle = self._k.OpenProcess(0x00100000 | 0x1000, False, pid)
+        if not self._handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def image(self) -> Path:
+        from ctypes import wintypes
+        buf = self._ctypes.create_unicode_buffer(32768)
+        count = wintypes.DWORD(len(buf))
+        if not self._k.QueryFullProcessImageNameW(self._handle, 0, buf, self._ctypes.byref(count)):
+            raise self._ctypes.WinError(self._ctypes.get_last_error())
+        return Path(buf.value).resolve(strict=True)
+
+    def birth(self) -> int:
+        from ctypes import wintypes
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not self._k.GetProcessTimes(self._handle, *[self._ctypes.byref(t) for t in times]):
+            raise self._ctypes.WinError(self._ctypes.get_last_error())
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+
+    def wait(self, ms: int) -> bool:
+        result = self._k.WaitForSingleObject(self._handle, ms)
+        if result == 0:
+            return True
+        if result == 258:
+            return False
+        raise self._ctypes.WinError(self._ctypes.get_last_error())
+
+    def close(self) -> None:
+        self._k.CloseHandle(self._handle)
+
+
+def _process_birth(pid: int) -> int:
+    process = _ParentProcess(pid)
+    try:
+        return process.birth()
+    finally:
+        process.close()
+
+
+def _atomic_replace(source: Path, target: Path, backup: Path) -> None:
+    import ctypes
+    from ctypes import wintypes
+    api = _kernel32().ReplaceFileW
+    api.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID]
+    api.restype = wintypes.BOOL
+    if not api(str(target), str(source), str(backup), 0, None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _restart(target: Path) -> None:
+    env = os.environ.copy()
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    proc = subprocess.Popen([str(target)], cwd=target.parent, env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        if proc.wait(timeout=1.5) != 0:
+            raise UpdateError("Builder restart failed")
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def signal_update_started(token: str) -> None:
+    """Called only after the new frozen GUI has reached its first idle event."""
+    if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+        raise UpdateError("Invalid startup token")
+    target = _current_target()
+    h = _Handoff(target.parent, token)
+    config = h.path(".json")
+    if not _regular(config) or config.stat().st_size > 8192 or not _marker(h.path(".ready"), token, "ready") or not _marker(h.path(".go"), token, "go"):
+        raise UpdateError("Invalid startup handoff")
+    try:
+        data = json.loads(config.read_text(encoding="utf-8"))
+        digest, size = data["new_hash"], data["size"]
+        if not isinstance(digest, str) or not HEX_256.fullmatch(digest) or type(size) is not int or not MIN_EXE_BYTES <= size <= MAX_EXE_BYTES or not _matches(target, digest, size):
+            raise UpdateError("New executable did not verify")
+        _write_exclusive(h.path(".started.tmp"), f"started:{token}")
+        h.path(".started.tmp").rename(h.path(".started"))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise UpdateError("Startup signal failed") from exc
+
+
+def _restart_updated(h: _Handoff) -> None:
+    env = os.environ.copy()
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    proc = subprocess.Popen([str(h.target), "--update-started", h.token], cwd=h.folder, env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                raise OSError("업데이트 도우미 실행 실패 (PowerShell 정책 또는 접근 권한 확인)")
-            if ready.is_file() and ready.read_text(encoding="utf-8") == "ready":
-                # Commit only after the readiness handshake. Atomic publication
-                # of the marker prevents a timed-out helper from later updating
-                # if termination failed, even when the user eventually exits.
-                with go_temp.open("x", encoding="utf-8") as output:
-                    output.write("go")
-                    output.flush()
-                    os.fsync(output.fileno())
-                go_temp.rename(go)
-                return log
+                raise UpdateError("New builder exited before GUI startup")
+            if _marker(h.path(".started"), h.token, "started"):
+                return
             time.sleep(0.1)
-        raise OSError("업데이트 도우미 응답 시간 초과")
-    except (OSError, ValueError) as exc:
-        if proc is not None and proc.poll() is None:
-            # The parent remains alive; helper cannot commence replacement.
+        raise UpdateError("New builder GUI startup timed out")
+    except Exception:
+        if proc.poll() is None:
             try:
                 proc.terminate()
                 proc.wait(timeout=3)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        raise UpdateError(f"교체 도우미 실행 실패. 기존 EXE 유지. 로그: {log}") from exc
+        raise
+
+
+def _restore(h: _Handoff, old_hash: str, log) -> None:
+    backup = h.path(".previous.exe")
+    temp = h.path(".restore.tmp")
+    failed = h.path(".failed-new.exe")
+    if not _matches(backup, old_hash):
+        raise UpdateError(f"Verified backup unavailable: {backup}")
+    for attempt in range(_RETRY_COUNT):
+        if _matches(h.target, old_hash):
+            return
+        if not temp.exists():
+            _copy_exclusive(backup, temp)
+        if not _matches(temp, old_hash):
+            raise UpdateError("Restoration copy invalid")
+        try:
+            if h.target.exists():
+                if not _regular(h.target) or failed.exists():
+                    raise UpdateError("Unsafe restoration destination")
+                _atomic_replace(temp, h.target, failed)
+            else:
+                temp.rename(h.target)
+            if not _matches(h.target, old_hash):
+                raise UpdateError("Restoration verification failed")
+            return
+        except OSError:
+            if attempt == _RETRY_COUNT - 1 or failed.exists():
+                raise
+            time.sleep(_RETRY_SECONDS)
+    raise UpdateError("Restore timeout")
+
+
+def _apply_transaction(h: _Handoff, staged: Path, old_hash: str, new_hash: str, size: int, log) -> bool:
+    backup = h.path(".previous.exe")
+    replacement = h.path(".replacement.tmp")
+    atomic = h.path(".atomic-backup.exe")
+    attempted = False
+    try:
+        if not _matches(h.target, old_hash) or not _matches(staged, new_hash, size):
+            raise UpdateError("Files changed after parent exit")
+        _copy_exclusive(h.target, backup)
+        if not _matches(backup, old_hash):
+            raise UpdateError("Backup verification failed")
+        _copy_exclusive(staged, replacement)
+        if not _matches(replacement, new_hash, size):
+            raise UpdateError("Replacement copy invalid")
+        for attempt in range(_RETRY_COUNT):
+            if not _matches(h.target, old_hash) or not _matches(replacement, new_hash, size) or atomic.exists():
+                raise UpdateError("Files changed during replacement")
+            attempted = True
+            try:
+                _atomic_replace(replacement, h.target, atomic)
+                break
+            except OSError:
+                if attempt == _RETRY_COUNT - 1 or not _matches(h.target, old_hash) or not replacement.exists() or atomic.exists():
+                    raise
+                time.sleep(_RETRY_SECONDS)
+        if not _matches(h.target, new_hash, size) or not _matches(backup, old_hash) or not _matches(atomic, old_hash):
+            raise UpdateError("Replacement did not verify")
+        _restart_updated(h)
+        log(f"Update complete; verified previous EXE: {backup}")
+        # Successful only; the running helper .exe cannot be removed on Windows.
+        for path in (staged, h.path(".ready"), h.path(".ready.tmp"), h.path(".go"), h.path(".go.tmp"),
+                     h.path(".json"), h.path(".started"), h.path(".started.tmp")):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                log(f"Cleanup deferred: {path}: {exc}")
+        return True
+    except Exception as exc:
+        log(f"Update failed: {exc}; staged: {staged}; backup: {backup}")
+        if attempted:
+            try:
+                _restore(h, old_hash, log)
+                log("Previous EXE restored")
+            except Exception as restore_error:
+                log(f"Rollback failed: {restore_error}; verified backup if available: {backup}")
+        if _matches(h.target, old_hash):
+            try:
+                _restart(h.target)
+            except Exception as restart_error:
+                log(f"Start previous EXE manually: {restart_error}")
+        return False
+
+
+def _windows_frozen() -> bool:
+    return os.name == "nt" and bool(getattr(sys, "frozen", False))
+
+
+def run_apply_update(argv: list[str]) -> int:
+    """Dispatch only argv after --apply-update; never fall through to normal GUI."""
+    if not _windows_frozen() or len(argv) != 1 or not _TOKEN.fullmatch(argv[0]):
+        return 2
+    token = argv[0]
+    raw = Path(sys.executable)
+    try:
+        if not _regular(raw) or raw.name != f".GenesisDH-update-{token}.helper.exe":
+            return 2
+        folder = raw.resolve(strict=True).parent
+        if not _is_fixed_drive(folder) or _is_removable(folder) or any(_firmware_or_card(p) for p in (folder, *folder.parents)):
+            return 2
+        h = _Handoff(folder, token)
+        config = h.path(".json")
+        logfile = h.path(".log")
+        if not _regular(config) or config.stat().st_size > 8192 or not _regular(logfile):
+            return 2
+    except OSError:
+        return 2
+
+    def log(message: str) -> None:
+        # Windowed PyInstaller may not have a stdout stream. Log directly.
+        try:
+            with logfile.open("a", encoding="utf-8") as out:
+                out.write(message + "\n")
+        except OSError:
+            pass
+
+    parent = lock = None
+    try:
+        lock = _UpdateLock(h.target)
+        data = json.loads(config.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or set(data) != {"pid", "birth", "staged", "old_hash", "new_hash", "size"}:
+            raise UpdateError("Invalid helper configuration")
+        pid, birth, name, old_hash, new_hash, size = (data[k] for k in ("pid", "birth", "staged", "old_hash", "new_hash", "size"))
+        if (type(pid) is not int or not 0 < pid < 2**32 or type(birth) is not int or birth <= 0
+            or not isinstance(name, str) or not _PENDING.fullmatch(name)
+            or not isinstance(old_hash, str) or not HEX_256.fullmatch(old_hash)
+            or not isinstance(new_hash, str) or not HEX_256.fullmatch(new_hash)
+            or type(size) is not int or not MIN_EXE_BYTES <= size <= MAX_EXE_BYTES):
+            raise UpdateError("Invalid helper arguments")
+        staged = folder / name
+        if not _matches(h.target, old_hash) or not _matches(staged, new_hash, size) or not _matches(raw, new_hash, size):
+            raise UpdateError("Target, staged or helper hash mismatch")
+        for suffix in (".ready", ".ready.tmp", ".go", ".go.tmp", ".started", ".started.tmp", ".previous.exe", ".replacement.tmp", ".atomic-backup.exe", ".restore.tmp", ".failed-new.exe"):
+            if h.path(suffix).exists() or h.path(suffix).is_symlink():
+                raise UpdateError("Helper path already occupied")
+        parent = _ParentProcess(pid)
+        if parent.image() != h.target or parent.birth() != birth:
+            raise UpdateError("Parent process identity mismatch")
+        _write_exclusive(h.path(".ready.tmp"), f"ready:{token}")
+        h.path(".ready.tmp").rename(h.path(".ready"))
+        if not parent.wait(_PARENT_WAIT_MS):
+            raise UpdateError("Builder did not exit")
+        if not _marker(h.path(".go"), token, "go"):
+            raise UpdateError("Update handoff was not committed")
+        if not _matches(raw, new_hash, size):
+            raise UpdateError("Helper image changed")
+        return 0 if _apply_transaction(h, staged, old_hash, new_hash, size, log) else 1
+    except Exception as exc:
+        log(f"Update helper stopped: {exc}")
+        return 1
+    finally:
+        if parent is not None:
+            parent.close()
+        if lock is not None:
+            lock.close()
+
+
+def launch_update_helper(prepared: PreparedUpdate) -> Path:
+    """Launch the verified new EXE as separate helper; caller must then exit."""
+    _check_prepared(prepared)
+    target = prepared.target_path
+    token = uuid.uuid4().hex
+    h = _Handoff(target.parent, token)
+    helper, logfile = h.path(".helper.exe"), h.path(".log")
+    proc = None
+    log_created = False
+    try:
+        _write_exclusive(logfile, "Starting verified EXE helper\n")
+        log_created = True
+        if target != h.target:
+            raise UpdateError("Unexpected target executable name")
+        _copy_exclusive(prepared.staged_path, helper)
+        if not _matches(helper, prepared.new_sha256, prepared.new_size):
+            raise UpdateError("Helper copy verification failed")
+        _write_exclusive(h.path(".json"), json.dumps({
+            "pid": os.getpid(), "birth": _process_birth(os.getpid()),
+            "staged": prepared.staged_path.name, "old_hash": prepared.old_sha256,
+            "new_hash": prepared.new_sha256, "size": prepared.new_size,
+        }))
+        env = os.environ.copy()
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        proc = subprocess.Popen([str(helper), "--apply-update", token], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=target.parent, env=env,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        # Allow time for PyInstaller onefile extraction and hash validation.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise OSError("Update helper exited before readiness")
+            if _marker(h.path(".ready"), token, "ready"):
+                _write_exclusive(h.path(".go.tmp"), f"go:{token}")
+                h.path(".go.tmp").rename(h.path(".go"))
+                return logfile
+            time.sleep(0.1)
+        raise OSError("Update helper readiness timeout")
+    except (OSError, ValueError, UpdateError) as exc:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if log_created:
+            try:
+                with logfile.open("a", encoding="utf-8") as output:
+                    output.write(f"Helper launch failed: {exc}\n")
+            except OSError:
+                pass
+        raise UpdateError(f"교체 도우미 실행 실패. 기존 EXE 및 검증본 유지. 로그: {logfile}") from exc

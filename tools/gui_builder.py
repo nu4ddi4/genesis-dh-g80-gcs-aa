@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -30,8 +31,8 @@ from builder_workflow import (  # noqa: E402
 )
 from collect_logs import check_sd_card, collect_bug_report_zip, create_gcs_diag_marker  # noqa: E402
 from builder_updater import (  # noqa: E402
-    __version__, check_for_update, can_auto_update, prepare_update, launch_update_helper,
-    discard_prepared_update, ReleaseInfo, PreparedUpdate,
+    __version__, UPSTREAM_BASE, check_for_update, can_auto_update, prepare_update, launch_update_helper,
+    discard_prepared_update, ReleaseInfo, PreparedUpdate, run_apply_update, signal_update_started,
 )
 
 APP_TITLE = f"제네시스 DH 안드로이드 오토 · SD 패키지 준비 (v{__version__} 개발판)"
@@ -114,6 +115,8 @@ class BuilderApp(tk.Tk):
             font=("Segoe UI", 13, "bold"),
         )
         hdr.pack(anchor="w", pady=(0, 2))
+        ttk.Label(container, text=f"포크 v{__version__} · Upstream 기준: {UPSTREAM_BASE}",
+                  foreground="#444444").pack(anchor="w", pady=(0, 2))
         updates = ttk.Frame(container)
         updates.pack(fill="x", pady=(0, 4))
         self.update_btn = ttk.Button(updates, text="업데이트 확인", command=self._manual_update_check)
@@ -640,10 +643,37 @@ class BuilderApp(tk.Tk):
         self.after(100, self._poll_events)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    # Dispatch strictly before constructing Tk; a malformed helper invocation
+    # must never fall through to the normal builder GUI.
+    startup_token = None
+    if args:
+        if args[0] == "--apply-update":
+            return run_apply_update(args[1:])
+        if (len(args) == 2 and args[0] == "--update-started"
+                and re.fullmatch(r"[0-9a-f]{32}", args[1]) and can_auto_update()):
+            startup_token = args[1]
+        else:
+            return 2
+    # Retained helper copy is not a general-purpose builder.
+    if getattr(sys, "frozen", False) and Path(sys.executable).name.lower().endswith(".helper.exe"):
+        return 2
     app = BuilderApp()
+    exit_code = 0
+    if startup_token is not None:
+        def signal_startup() -> None:
+            nonlocal exit_code
+            try:
+                # Tk is initialized and the first idle cycle is reached.
+                signal_update_started(startup_token)
+            except Exception:
+                # No health marker: the helper will preserve/restore old EXE.
+                exit_code = 1
+                app.destroy()
+        app.after_idle(signal_startup)
     app.mainloop()
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
