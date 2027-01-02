@@ -59,7 +59,7 @@ printf 'done\\n' >> history
 
 
 class AppUpgradeWait(unittest.TestCase):
-    def simulate(self, run_for, rc, restore_fail=False, retire_fail=False, sync_fail=False):
+    def simulate(self, run_for, rc, restore_fail=False, retire_fail=False, sync_fail=False, receipt=True, banner_fail=False):
         data = (BASE / "AppUpgrade").read_text()
         block = data[data.index('# Hold AppUpgrade so stock AppSettings does not trigger premature reboot.'):]
         with tempfile.TemporaryDirectory() as td:
@@ -72,6 +72,9 @@ LOGDIR=$1
 RESTORE_FAIL=$4
 RETIRE_FAIL=$5
 SYNC_FAIL=$6
+RUNNER_LOG="$LOGDIR/runner"
+[ "$7" = 0 ] || printf '%s\\n' STAGING_VERIFIED=1 > "$RUNNER_LOG"
+progress_write() { printf '%s\\n' "$1" > "$LOGDIR/progress"; [ "$8" = 0 ]; }
 elapsed=0
 kill() { [ "$elapsed" -lt "$RUN_FOR" ]; }
 sleep() { elapsed=$((elapsed + $1)); printf '%s\\n' "$elapsed" > "$LOGDIR/elapsed"; }
@@ -81,7 +84,8 @@ sd_restore_ro() { [ "$RESTORE_FAIL" = 1 ] && return 1; return 0; }
 retire_install_triggers() { printf '%s\\n' "$RUN_RC" > "$LOGDIR/retire_called"; [ "$RETIRE_FAIL" = 1 ] && return 1; return 0; }
 """ + block
             argv = ["fixture", td, str(run_for), str(rc), "1" if restore_fail else "0",
-                    "1" if retire_fail else "0", "1" if sync_fail else "0"]
+                    "1" if retire_fail else "0", "1" if sync_fail else "0",
+                    "1" if receipt else "0", "1" if banner_fail else "0"]
             r = subprocess.run(["/bin/dash", "-c", script] + argv,
                                capture_output=True, text=True, check=False)
             d = Path(td)
@@ -89,7 +93,8 @@ retire_install_triggers() { printf '%s\\n' "$RUN_RC" > "$LOGDIR/retire_called"; 
             syncs = (d / "sync_calls").read_text().splitlines() if (d / "sync_calls").exists() else []
             retire_rc = (d / "retire_called").read_text().strip() if (d / "retire_called").exists() else ""
             return {"rc": r.returncode, "elapsed": int((d / "elapsed").read_text()),
-                    "log": log, "syncs": syncs, "retire_rc": retire_rc}
+                    "log": log, "syncs": syncs, "retire_rc": retire_rc,
+                    "progress": (d / "progress").read_text().strip()}
 
     def test_success_short_hold_60s_after_completion(self):
         out = self.simulate(150, 0)
@@ -98,12 +103,14 @@ retire_install_triggers() { printf '%s\\n' "$RUN_RC" > "$LOGDIR/retire_called"; 
         self.assertNotIn("still active after 600s", out["log"])
         self.assertEqual(out["retire_rc"], "0")
         self.assertEqual(out["syncs"], ["sync"])
+        self.assertTrue(out["progress"].endswith("|ok"))
 
     def test_failure_short_delay(self):
         out = self.simulate(150, 1)
         self.assertEqual((out["rc"], out["elapsed"]), (0, 170))
         self.assertIn("=== install failed (rc=1); short 20s wait ===", out["log"])
         self.assertNotIn("install completed", out["log"])
+        self.assertTrue(out["progress"].endswith("|fail"))
 
     def test_active_update_at_600_retains_protection_until_end(self):
         out = self.simulate(650, 0)
@@ -115,16 +122,29 @@ retire_install_triggers() { printf '%s\\n' "$RUN_RC" > "$LOGDIR/retire_called"; 
         out = self.simulate(150, 0, restore_fail=True)
         self.assertEqual((out["rc"], out["elapsed"]), (0, 600))
         self.assertNotIn("install completed", out["log"])
+        self.assertTrue(out["progress"].endswith("|fail"))
 
     def test_retire_failure_keeps_original_600s_budget(self):
         out = self.simulate(150, 0, retire_fail=True)
         self.assertEqual((out["rc"], out["elapsed"]), (0, 600))
         self.assertNotIn("install completed", out["log"])
+        self.assertTrue(out["progress"].endswith("|fail"))
 
     def test_sync_failure_keeps_original_600s_budget(self):
         out = self.simulate(150, 0, sync_fail=True)
         self.assertEqual((out["rc"], out["elapsed"]), (0, 600))
         self.assertNotIn("install completed", out["log"])
+        self.assertTrue(out["progress"].endswith("|fail"))
+
+
+    def test_missing_receipt_not_green(self):
+        out = self.simulate(150, 0, receipt=False)
+        self.assertEqual((out["rc"], out["elapsed"]), (0, 210))
+        self.assertTrue(out["progress"].endswith("|fail"))
+
+    def test_failed_banner_does_not_change_install_hold(self):
+        out = self.simulate(150, 0, banner_fail=True)
+        self.assertEqual((out["rc"], out["elapsed"]), (0, 210))
 
 
 class InstallerElapsed(unittest.TestCase):

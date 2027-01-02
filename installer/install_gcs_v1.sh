@@ -22,7 +22,7 @@ MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
 MD5_BOOT_HOOK_SH="beffc1704e41bc9fb04a34c06dd7ebd5"
 MD5_POST_BOOT_SH="0996019045d1b0fcf8bfea6fd052d2ee"
-MD5_APPUPGRADE_SH="241f5788bf7497965485718541c1092d"
+MD5_APPUPGRADE_SH="70f9380c2d687c015930e9183e309a93"
 MD5_RECOVERY_GUARD_SH="760e26c420809f44e43de2681824e946"
 
 LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
@@ -157,7 +157,18 @@ log "Step 0: free=$AVAIL_KB KB older-backup reclaimable=$RECLAIM_KB KB"
 [ "$EFF_AVAIL_KB" -ge 1200000 ] ||
     { log "FATAL: insufficient free space for a staged update; active generation retained"; exit 1; }
 
+# Progress is best-effort, scoped to this entry's existing lock. Write to
+# a private temporary file and publish by rename (no partial reads).
+progress_write() {
+    [ "$DH_GCS_PROGRESS_DIR" = /tmp/dh_proj_entry.lock ] || return 0
+    ( umask 077; printf '%s\n' "$1" > "$DH_GCS_PROGRESS_DIR/progress.$$" &&
+      [ ! -d /tmp/dh_gcs_progress ] &&
+      mv -f "$DH_GCS_PROGRESS_DIR/progress.$$" /tmp/dh_gcs_progress ) 2>/dev/null ||
+        rm -f "$DH_GCS_PROGRESS_DIR/progress.$$" 2>/dev/null || true
+}
+
 # Step 1: Strict MD5 Integrity Check of ALL 23 payload files BEFORE modifying anything
+progress_write '10|1/4 File check|Verifying 23 payload files...|run' || true
 log "Step 1: Verifying MD5 integrity of all 23 v1.1 payload files on $OUTBASE..."
 verify_md5() {
     f="$1"
@@ -206,6 +217,7 @@ if [ "$FAIL" -ne 0 ]; then
 fi
 log "Step 1: ALL 23 payload files passed MD5 verification!"
 
+progress_write '35|2/4 Copying|Installing G80 overlay & libs...|run' || true
 # Step 2: The current generation is never deleted or modified here.
 retire_old() {
     rm -rf "${OV}_old" && sync || { log "FATAL: old backup cleanup failed"; exit 1; }
@@ -369,6 +381,7 @@ rm -f "$TARGET/.ldcache_v1_ok" "$TARGET/ld.so.cache"
 rm -rf "$TARGET/g80_src/app/share" "$TARGET/g80_src/app/bin" "$TARGET/g80_src/qml_imports" "$TARGET/g80_src/extra_libs" 2>/dev/null || true
 
 # Step 3: Post-stage MD5 verification inside $TARGET
+progress_write '70|3/4 Verifying|Checking staged binaries...|run' || true
 log "Step 3: Verifying staged files inside $TARGET..."
 PFAIL=0
 verify_md5 "$TARGET/app/bin/UIStateManagerDaemon"      "6c49c3291ef54c2b90faf5bda43fee4c" || PFAIL=1
@@ -398,6 +411,7 @@ fi
 log "Step 3: All staged binaries & configs verified!"
 
 # Step 4: Install boot_hook.sh & post_boot.sh and syntax-check with /bin/dash -n
+progress_write '90|4/4 Finishing|Updating startup guard & sync...|run' || true
 log "Step 4: Installing boot_hook.sh & post_boot.sh..."
 if [ ! -f "$OUTBASE/boot_hook_v1.sh" ] || [ ! -f "$OUTBASE/post_boot_v1.sh" ]; then
     log "FATAL: Missing boot_hook_v1.sh or post_boot_v1.sh on $OUTBASE! Aborting."
