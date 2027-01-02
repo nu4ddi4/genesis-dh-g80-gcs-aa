@@ -294,14 +294,14 @@ class GuiLogicTests(unittest.TestCase):
             offer.assert_called_once_with(release)
 
     def test_apply_update_dispatches_before_tk(self):
-        with patch.object(gui, "BuilderApp") as builder, \
+        with patch.object(gui, "WizardApp") as builder, \
              patch.object(gui, "run_apply_update", return_value=0) as helper:
             self.assertEqual(gui.main(["--apply-update", "a" * 32]), 0)
             helper.assert_called_once_with(["a" * 32])
             builder.assert_not_called()
 
     def test_bad_helper_command_does_not_start_gui(self):
-        with patch.object(gui, "BuilderApp") as builder, \
+        with patch.object(gui, "WizardApp") as builder, \
              patch.object(gui, "run_apply_update", return_value=2) as helper:
             self.assertEqual(gui.main(["--apply-update"]), 2)
             self.assertEqual(gui.main(["--unknown", "--apply-update"]), 2)
@@ -311,7 +311,7 @@ class GuiLogicTests(unittest.TestCase):
 
     def test_relaunched_gui_signals_only_after_tk_initialization(self):
         token = "a" * 32
-        with patch.object(gui, "BuilderApp") as builder, \
+        with patch.object(gui, "WizardApp") as builder, \
              patch.object(gui, "can_auto_update", return_value=True), \
              patch.object(gui, "signal_update_started") as signal:
             instance = builder.return_value
@@ -322,7 +322,7 @@ class GuiLogicTests(unittest.TestCase):
             instance.destroy.assert_not_called()
 
     def test_relaunched_gui_bad_health_marker_exits(self):
-        with patch.object(gui, "BuilderApp") as builder, \
+        with patch.object(gui, "WizardApp") as builder, \
              patch.object(gui, "can_auto_update", return_value=True), \
              patch.object(gui, "signal_update_started", side_effect=RuntimeError("invalid marker")):
             instance = builder.return_value
@@ -331,14 +331,14 @@ class GuiLogicTests(unittest.TestCase):
             instance.destroy.assert_called_once()
 
     def test_relaunched_gui_requires_exact_token_and_frozen_windows(self):
-        with patch.object(gui, "BuilderApp") as builder, \
+        with patch.object(gui, "WizardApp") as builder, \
              patch.object(gui, "can_auto_update", return_value=False):
             self.assertEqual(gui.main(["--update-started", "a" * 32]), 2)
             self.assertEqual(gui.main(["--update-started", "bad"]), 2)
             builder.assert_not_called()
 
     def test_retained_helper_cannot_open_normal_builder(self):
-        with patch.object(gui, "BuilderApp") as builder, \
+        with patch.object(gui, "WizardApp") as builder, \
              patch.object(gui.sys, "frozen", True, create=True), \
              patch.object(gui.sys, "executable", "a.helper.exe"):
             self.assertEqual(gui.main([]), 2)
