@@ -17,7 +17,7 @@ Open-source, **DMCA-safe** persistent overlay installer, native C HUD/cluster br
 - **Windows 1-Click GUI 빌더 (`GenesisDH_Builder.exe` — WSL/터미널 불필요)**
   - 순수 Python 기반 LGU RSA+AES 복호화 + Partclone v1 + 읽기 전용 Ext4 파서 (`tools/native_extractor.py`)
   - **임시 3.2 GB 이미지 미생성**, **WSL·Linux·관리자 권한 불필요**, 약 **20초** 만에 23/23 MD5 검증 SD 카드 패키지 생성
-  - GitHub Actions CI가 오픈소스 MIT 브리지 2개와 GenesisDH_Builder.exe를 자동 빌드·테스트합니다. 새 릴리스는 브리지를 내장한 EXE와 자동 업데이트 무결성 검사용 SHA256SUMS.txt만 게시합니다.
+  - GitHub Actions CI가 오픈소스 MIT 브리지 2개와 GenesisDH_Builder.exe를 자동 빌드·테스트합니다. 새 릴리스는 브리지를 내장한 EXE와 수동 다운로드 무결성 검사용 SHA256SUMS.txt만 게시합니다.
 - **Android Auto 화면 크기(DPI) 조절 (`v49` 신기능)**
   - `VideoSink::addSupportedConfiguration` 런타임 후킹으로 **100~260 DPI** 자유 조절 (`190`: 패치 기본값·추천, `240`: 순정 기본값, `160`: Coolwalk 넓은 분할화면)
   - GUI에서 프리셋 선택 가능, **설치 후에도 SD 카드 최상위 `AA_DPI.txt` 숫자만 바꾸면 재설치 없이 즉시 반영**
@@ -88,7 +88,7 @@ genesis-dh-g80-gcs-aa/
 
 **개발판 주의:** 이 경로는 PC 패키지 준비 전용입니다. 실차 설치·복구 승인이 아니며 순정 SD와 공식 다운로드를 별도로 보존하세요. 빌드 중에는 입력 변경을 막고, 창 닫기는 확인합니다(기본값은 계속 기다리기). 검증 후 이동이 실패하면 보존 경로를 안내합니다. 기존 SD 점검과 로그 수집 기능은 유지됩니다.
 
-포크 자체 버전은 CalVer YY.M.N (현재 개발판 27.1.3), upstream 기준은 emrdole-kr v1.2.3으로 별도 표기합니다. 온라인 업데이트 개발판은 [동의 기반 업데이트 안내](docs/BUILDER_ONLINE_UPDATE.md)를 확인하세요.
+포크 자체 버전은 CalVer YY.M.N (현재 개발판 27.1.4), upstream 기준은 emrdole-kr v1.2.3으로 별도 표기합니다. 온라인 업데이트 개발판은 [릴리스 확인 및 수동 업데이트 안내](docs/BUILDER_ONLINE_UPDATE.md)를 확인하세요.
 
 **SD 마커 관리:** 위저드 첫 화면에서 차량용 SD 최상위를 선택하면 마커 상태를 표시하고, 마지막 확인 단계에서 변경할 마커를 요약합니다. Windows의 이동식 FAT32 루트 중 확인된 DH 지도/설치 패키지 카드만 변경할 수 있습니다. DISABLE_GCS·UNINSTALL_GCS·KEEP_INSTALLER는 생성/해제, RESET_GCS_WATCHDOG·GCS_DIAG는 생성합니다. 완전 복원 요청은 기본값 아니오인 확인창을 요구하며 실제 차량 복원은 PC에서 실행하지 않습니다. SD가 바뀌거나 파일이 불명확하면 변경을 거부합니다. **루트 변경 버튼은 실제 차량용 SD만 대상으로 사용하세요.** 이 위저드의 Windows 실제 Tk 화면과 물리 SD 작업은 아직 검증하지 않았습니다. 헤드리스 상태·실행 계획 시험과 실제 차량 확인은 별개입니다.
 

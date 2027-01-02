@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 import queue
-import re
 import subprocess
 import sys
 import threading
@@ -35,10 +34,8 @@ from builder_workflow import (  # noqa: E402
 )
 from collect_logs import check_sd_card, collect_bug_report_zip  # noqa: E402
 from builder_updater import (  # noqa: E402
-    __version__, UPSTREAM_BASE, check_for_update, can_auto_update, prepare_update, launch_update_helper,
-    discard_prepared_update, ReleaseInfo, PreparedUpdate, run_apply_update, signal_update_started,
+    __version__, UPSTREAM_BASE, RELEASES_URL, check_for_update, ReleaseInfo,
 )
-
 APP_TITLE = f"제네시스 DH 안드로이드 오토 · SD 패키지 준비 (v{__version__} 개발판)"
 GITHUB_ISSUES_URL = "https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/issues/new/choose"
 
@@ -91,11 +88,7 @@ class BuilderApp(tk.Tk):
         self._builder_input_ok = False
         self._sd_snapshot: SDMarkerSnapshot | None = None
         self._update_checking = False
-        self._update_downloading = False
-        self._update_applying = False
-        self._pending_release: ReleaseInfo | None = None
-        self._last_update_release: ReleaseInfo | None = None
-        self._offered_versions: set[str] = set()
+        self._pending_update_url: str | None = None
         self._validation_after: str | None = None
         self._validation_generation = 0
         self._validation_requests: queue.Queue[tuple[int, str, str]] = queue.Queue(maxsize=1)
@@ -146,7 +139,7 @@ class BuilderApp(tk.Tk):
                   foreground="#444444").pack(anchor="w", pady=(0, 2))
         updates = ttk.Frame(container)
         updates.pack(fill="x", pady=(0, 4))
-        self.update_btn = ttk.Button(updates, text="업데이트 확인", command=self._manual_update_check)
+        self.update_btn = ttk.Button(updates, text="업데이트 확인 / 릴리스", command=self._manual_update_check)
         self.update_btn.pack(side="left", padx=(0, 8))
         ttk.Label(updates, textvariable=self.update_status_var, wraplength=570).pack(side="left")
         sub = ttk.Label(
@@ -286,7 +279,7 @@ class BuilderApp(tk.Tk):
         self._sync_sd_controls()
 
     def _sync_sd_controls(self) -> None:
-        available = not (self._running or self._update_downloading or self._sd_busy)
+        available = not (self._running or self._sd_busy)
         self.sd_choose_btn.configure(state="normal" if available else "disabled")
         selected = bool(self.sd_var.get().strip())
         for button in (self.sd_refresh_btn, self.check_btn, self.logs_btn):
@@ -300,12 +293,12 @@ class BuilderApp(tk.Tk):
                 off.configure(state="normal" if writable and state == "active" else "disabled")
 
     def _sync_direct_write_controls(self) -> None:
-        idle = not (self._running or self._update_downloading or self._sd_busy)
+        idle = not (self._running or self._sd_busy)
         self.direct_write_btn.configure(state="normal" if idle and self._builder_input_ok else "disabled")
         self.existing_write_btn.configure(state="normal" if idle else "disabled")
 
     def _choose_sd_write_target(self, build_first: bool) -> None:
-        if self._running or self._update_downloading or self._sd_busy:
+        if self._running or self._sd_busy:
             return
         package = None
         if not build_first:
@@ -360,7 +353,7 @@ class BuilderApp(tk.Tk):
         self._offer_pending_release()
 
     def _start_existing_sd_copy(self, package: Path, target: SDWriteTarget) -> None:
-        if self._running or self._update_downloading or self._sd_busy:
+        if self._running or self._sd_busy:
             return
         self._sd_copy_active = True
         self._set_running(True)
@@ -408,7 +401,7 @@ class BuilderApp(tk.Tk):
         self._offer_pending_release()
 
     def _browse_sd(self) -> None:
-        if self._running or self._update_downloading or self._sd_busy:
+        if self._running or self._sd_busy:
             return
         chosen = filedialog.askdirectory(title="Genesis DH 차량용 SD 카드 최상위 선택", mustexist=True)
         if chosen:
@@ -416,7 +409,7 @@ class BuilderApp(tk.Tk):
             self._refresh_sd_state()
 
     def _refresh_sd_state(self) -> None:
-        if self._running or self._update_downloading or self._sd_busy or not self.sd_var.get().strip():
+        if self._running or self._sd_busy or not self.sd_var.get().strip():
             return
         selected = self.sd_var.get()
         self._sd_snapshot = None
@@ -473,7 +466,7 @@ class BuilderApp(tk.Tk):
         can_clear = {row[0]: row[2] for row in SD_MARKER_ROWS}
         if name not in can_clear or (not enabled and not can_clear[name]):
             return
-        if self._running or self._update_downloading or self._sd_busy or snapshot is None or not snapshot.writable:
+        if self._running or self._sd_busy or snapshot is None or not snapshot.writable:
             return
         if snapshot.states.get(name) != ("inactive" if enabled else "active"):
             return
@@ -570,7 +563,7 @@ class BuilderApp(tk.Tk):
 
     def _validate_g80_hint(self) -> None:
         """Debounce edits and avoid filesystem calls on Tk's event thread."""
-        if self._running or self._update_downloading or self._sd_busy:
+        if self._running or self._sd_busy:
             return
         self._cancel_validation()
         self.build_btn.configure(state="disabled")
@@ -588,7 +581,7 @@ class BuilderApp(tk.Tk):
 
     def _queue_validation(self) -> None:
         self._validation_after = None
-        if self._running or self._update_downloading or self._sd_busy:
+        if self._running or self._sd_busy:
             return
         request = (self._validation_generation, self.g80_var.get(), self.out_var.get())
         # Keep only the newest waiting request. One daemon worker is sufficient
@@ -613,7 +606,7 @@ class BuilderApp(tk.Tk):
             self._events.put(("validation", (generation, ok, hint)))
 
     def _apply_validation(self, generation: int, ok: bool, hint: str) -> None:
-        if self._running or self._update_downloading or self._sd_busy or generation != self._validation_generation:
+        if self._running or self._sd_busy or generation != self._validation_generation:
             return
         self.g80_hint.configure(foreground="#0a7d32" if ok else "#a33b00")
         self.g80_check_var.set(hint)
@@ -656,12 +649,6 @@ class BuilderApp(tk.Tk):
         if self._sd_writing:
             if not messagebox.askyesno("SD 마커 작업 중 · 종료?", "SD 쓰기가 진행 중입니다. 작업 완료 후 종료하는 것을 권장합니다. 응답이 멈춘 경우만 종료하고 마커 상태를 다시 확인하세요. 종료할까요?", default=messagebox.NO):
                 return
-        if self._update_applying:
-            messagebox.showinfo("업데이트 준비 중", "안전한 교체 도우미 시작을 확인 중입니다. 잠시 기다려 주세요.")
-            return
-        if self._update_downloading:
-            if not messagebox.askyesno("다운로드 중 · 종료?", "다운로드가 아직 끝나지 않았습니다. 종료하면 검증되지 않은 파일은 실행되지 않으며 기존 EXE는 유지됩니다. 정말 종료하시겠습니까?", default=messagebox.NO):
-                return
         if self._running:
             if not messagebox.askyesno(
                 "생성 진행 중 · 강제 종료?",
@@ -690,7 +677,7 @@ class BuilderApp(tk.Tk):
         self.log_box.configure(state="disabled")
 
     def _start_build(self, sd_target: SDWriteTarget | None = None) -> None:
-        if self._running or self._update_downloading or self._sd_busy:
+        if self._running or self._sd_busy:
             return
         try:
             # Snapshot only strings here; verify again in the build thread.
@@ -732,16 +719,16 @@ class BuilderApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _sync_update_controls(self) -> None:
-        busy = self._running or self._update_checking or self._update_downloading or self._sd_busy
+        busy = self._running or self._update_checking or self._sd_busy
         self.update_btn.configure(state="disabled" if busy else "normal")
 
     def _manual_update_check(self) -> None:
-        if self._running or self._update_downloading or self._update_checking or self._sd_busy:
+        if self._running or self._update_checking or self._sd_busy:
             return
         self._begin_update_check(manual=True)
 
     def _begin_update_check(self, manual: bool) -> None:
-        if self._update_checking or self._update_downloading:
+        if self._update_checking:
             return
         self._update_checking = True
         self._sync_update_controls()
@@ -760,104 +747,39 @@ class BuilderApp(tk.Tk):
     def _handle_update_check(self, manual: bool, release: ReleaseInfo | None, error: str | None) -> None:
         self._update_checking = False
         self._sync_update_controls()
+        url = RELEASES_URL
         if error is not None:
-            # Startup check is best-effort: no dialog or error state on failure.
             self.update_status_var.set(f"현재 v{__version__}" + (" · 확인 실패" if manual else ""))
-            if manual and not self._running and not self._sd_busy:
-                messagebox.showwarning("업데이트 확인 실패", "네트워크 또는 GitHub 상태를 확인하세요. 기존 빌더는 그대로 사용할 수 있습니다.")
-            return
-        if release is None:
-            self._pending_release = None
+        elif release is None:
             self.update_status_var.set(f"현재 v{__version__} · 새 안정 버전 없음")
-            if manual and not self._running and not self._sd_busy:
-                messagebox.showinfo("업데이트 확인", "새 안정 버전이 없습니다.")
-            return
-        self._last_update_release = release
-        self.update_status_var.set(f"현재 v{__version__} · 새 버전 v{release.version}")
-        if self._running or self._update_downloading or self._sd_busy:
-            if release.version not in self._offered_versions:
-                self._pending_release = release
-            return
-        if manual or release.version not in self._offered_versions:
-            self._offer_release(release)
+        else:
+            # check_for_update validates the release against the fixed repository.
+            self.update_status_var.set(f"현재 v{__version__} · 새 버전 v{release.version} (수동 다운로드)")
+            if release.release_url.startswith(RELEASES_URL + "/tag/"):
+                url = release.release_url
+        # Startup checks are informational only; never pop up or open a browser.
+        # An explicit button click opens the official page even if the API is
+        # offline or there is no newer stable release.
+        if manual:
+            if self._running or self._sd_busy:
+                self._pending_update_url = url
+            else:
+                self._open_release_page(url)
+
+    def _open_release_page(self, url: str) -> None:
+        try:
+            if not webbrowser.open(url):
+                raise RuntimeError("브라우저를 열지 못했습니다.")
+        except Exception:
+            messagebox.showwarning("릴리스 페이지 열기 실패",
+                f"브라우저에서 공식 릴리스 페이지를 직접 열어 주세요.\n{url}")
 
     def _offer_pending_release(self) -> None:
-        if self._running or self._update_downloading or self._sd_busy:
+        if self._running or self._sd_busy:
             return
-        release, self._pending_release = self._pending_release, None
-        if release is not None and release.version not in self._offered_versions:
-            self._offer_release(release)
-
-    def _offer_release(self, release: ReleaseInfo) -> None:
-        if self._running or self._update_downloading or self._sd_busy:
-            if release.version not in self._offered_versions:
-                self._pending_release = release
-            return
-        # Consume before showing the modal, regardless of the user's answer.
-        self._pending_release = None
-        self._last_update_release = release
-        self._offered_versions.add(release.version)
-        notes = release.notes.strip()[:1200] or "변경 설명은 릴리스 페이지에서 확인할 수 있습니다."
-        info = f"현재 v{__version__} → 새 버전 v{release.version}\n\n{notes}\n\n"
-        if not can_auto_update():
-            if messagebox.askyesno("새 버전 안내", info + "현재 환경에서는 EXE 자동 교체를 지원하지 않습니다. 공식 릴리스 페이지를 열까요?", default=messagebox.NO):
-                webbrowser.open(release.release_url)
-            return
-        if not messagebox.askyesno("새 안정 버전", info +
-                "새 EXE와 SHA-256 목록을 다운로드해 검증할까요? 검증 후 교체 여부를 다시 확인합니다. "
-                "무서명 EXE는 Windows SmartScreen 경고가 나타날 수 있습니다.", default=messagebox.NO):
-            return
-        self._set_update_downloading(True)
-        self.update_status_var.set(f"v{release.version} 다운로드 및 SHA-256 검증 중…")
-
-        def download_worker() -> None:
-            try:
-                prepared = prepare_update(release)
-                self._events.put(("update_prepared", prepared))
-            except Exception as exc:
-                self._events.put(("update_error", str(exc)))
-
-        threading.Thread(target=download_worker, daemon=True).start()
-
-    def _set_update_downloading(self, active: bool) -> None:
-        self._update_downloading = active
-        if active:
-            self._cancel_validation()
-            self.build_btn.configure(state="disabled")
-        else:
-            self._update_applying = False
-            self._validate_g80_hint()
-        self._sync_update_controls()
-        self._sync_sd_controls()
-        self._sync_direct_write_controls()
-
-    def _handle_prepared_update(self, prepared: PreparedUpdate) -> None:
-        self.update_status_var.set("새 EXE SHA-256 검증 완료 · 교체 확인 대기")
-        if not messagebox.askyesno("다운로드 검증 완료",
-            "새 EXE의 SHA-256 및 크기 검증이 완료되었습니다. 기존 EXE를 백업하고 지금 종료·교체·재실행할까요? "
-            "실패하면 기존 파일은 보존됩니다.", default=messagebox.NO):
-            try:
-                discard_prepared_update(prepared)
-            except Exception as exc:
-                self.update_status_var.set(f"현재 v{__version__} · 임시 파일 정리 실패")
-                messagebox.showwarning("업데이트 취소", f"기존 EXE는 유지됩니다. 임시 파일을 실행하지 마세요.\n\n{exc}")
-            else:
-                self.update_status_var.set(f"현재 v{__version__} · 업데이트 취소")
-            finally:
-                self._set_update_downloading(False)
-            return
-        self._update_applying = True
-        self.update_status_var.set("교체 도우미 시작 확인 중…")
-
-        def apply_worker() -> None:
-            try:
-                log = launch_update_helper(prepared)
-                self._events.put(("update_helper_ready", log))
-            except Exception as exc:
-                error = f"{exc}\n검증된 임시 파일 보존: {prepared.staged_path}"
-                self._events.put(("update_error", error))
-
-        threading.Thread(target=apply_worker, daemon=True).start()
+        url, self._pending_update_url = self._pending_update_url, None
+        if url:
+            self._open_release_page(url)
 
     def _handle_custom_event(self, kind, payload) -> bool:
         return False
@@ -885,22 +807,6 @@ class BuilderApp(tk.Tk):
                 self._finish_sd_copy(*payload)
             elif kind == "update_check_result":
                 self._handle_update_check(*payload)
-            elif kind == "update_prepared":
-                self._handle_prepared_update(payload)
-            elif kind == "update_helper_ready":
-                self._cancel_validation()
-                self.destroy()
-                return
-            elif kind == "update_error":
-                self._set_update_downloading(False)
-                self.update_status_var.set(f"현재 v{__version__} · 업데이트 실패")
-                if self._last_update_release is not None:
-                    if messagebox.askyesno("업데이트 실패",
-                        f"기존 EXE는 유지됩니다.\n\n{payload}\n\n공식 릴리스 페이지를 열까요?",
-                        default=messagebox.NO):
-                        webbrowser.open(self._last_update_release.release_url)
-                else:
-                    messagebox.showerror("업데이트 실패", f"기존 EXE는 유지됩니다.\n\n{payload}")
             elif kind == "validation":
                 self._apply_validation(*payload)
             elif kind == "progress":
@@ -939,7 +845,7 @@ class BuilderApp(tk.Tk):
                     "공식 펌웨어 버전/다운로드 상태, 저장 공간, PC 경로를 확인하세요.\n"
                     "기존 완성 패키지는 그대로 유지됩니다. .building_ 임시 폴더가 남아 있으면 사용하지 마세요.\n\n"
                     f"상세 오류: {payload}")
-            # Result modals must have returned before offering a deferred update.
+            # Result modals must have returned before opening a manually requested release page.
             if kind in ("done", "publish_error", "error"):
                 self._offer_pending_release()
         self.after(100, self._poll_events)
@@ -1210,7 +1116,7 @@ class WizardApp(BuilderApp):
         banner.pack(fill="x", pady=4)
         ttk.Label(banner, text=f"개발판 v{__version__} · upstream {UPSTREAM_BASE} · 실차 검증 전",
                   foreground="#a33b00").pack(side="left")
-        self.update_btn = ttk.Button(banner, text="업데이트 확인", command=self._manual_update_check)
+        self.update_btn = ttk.Button(banner, text="업데이트 확인 / 릴리스", command=self._manual_update_check)
         self.update_btn.pack(side="right")
         ttk.Label(banner, textvariable=self.update_status_var).pack(side="right", padx=8)
         stepper = ttk.Frame(header)
@@ -1439,7 +1345,7 @@ class WizardApp(BuilderApp):
         self._wizard_input_mode()
 
     def _wizard_idle(self):
-        return not (self._running or self._sd_busy or self._update_downloading or self._update_applying)
+        return not (self._running or self._sd_busy)
 
     def _wizard_can_install(self):
         sd = self._wizard_sd
@@ -1791,43 +1697,18 @@ class WizardApp(BuilderApp):
         self._offer_pending_release()
         return True
 
-    def _set_update_downloading(self, active):
-        super()._set_update_downloading(active)
-        self._sync_direct_write_controls()
-
-
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    # Dispatch strictly before constructing Tk; a malformed helper invocation
-    # must never fall through to the normal builder GUI.
-    startup_token = None
+    # Browser-only releases have no executable replacement mode. Older clients
+    # invoking a new binary as a helper fail closed before any GUI or file writes.
     if args:
-        if args[0] == "--apply-update":
-            return run_apply_update(args[1:])
-        if (len(args) == 2 and args[0] == "--update-started"
-                and re.fullmatch(r"[0-9a-f]{32}", args[1]) and can_auto_update()):
-            startup_token = args[1]
-        else:
-            return 2
-    # Retained helper copy is not a general-purpose builder.
+        return 2
     if getattr(sys, "frozen", False) and Path(sys.executable).name.lower().endswith(".helper.exe"):
         return 2
     app = WizardApp()
-    exit_code = 0
-    if startup_token is not None:
-        def signal_startup() -> None:
-            nonlocal exit_code
-            try:
-                # Tk is initialized and the first idle cycle is reached.
-                signal_update_started(startup_token)
-            except Exception:
-                # No health marker: the helper will preserve/restore old EXE.
-                exit_code = 1
-                app.destroy()
-        app.after_idle(signal_startup)
     app.mainloop()
-    return exit_code
+    return 0
 
 
 if __name__ == "__main__":
