@@ -204,6 +204,12 @@ retire_install_triggers() {
 # Hold AppUpgrade so stock AppSettings does not trigger premature reboot.
 # For install_v1, poll the installer: if it fails (non-zero exit) release after a short
 # pause (20s) instead of keeping the stock update screen frozen for the full 600s.
+# On verified success the triggers are retired, the SD is restored read-only and
+# data is synced, so only a short confirmation hold (HOLD_AFTER_SUCCESS_S) remains.
+# Bounded to the original 600s budget so a bad edit cannot lengthen the wait.
+HOLD_AFTER_SUCCESS_S=60
+case "$HOLD_AFTER_SUCCESS_S" in ''|*[!0-9]*) HOLD_AFTER_SUCCESS_S=60 ;; esac
+[ "$HOLD_AFTER_SUCCESS_S" -le 600 ] || HOLD_AFTER_SUCCESS_S=600
 if [ "$MODE" = "install_v1" ]; then
     WAITED=0
     while kill -0 "$RUN_PID" 2>/dev/null; do
@@ -220,11 +226,16 @@ if [ "$MODE" = "install_v1" ]; then
         sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
         sleep 20
     else
-        retire_install_triggers || true
+        clean_ok=1
+        retire_install_triggers || clean_ok=0
         # No more installation writes while holding the stock update screen.
-        # A failed restoration must not shorten the existing safety hold.
-        sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
-        if [ "$WAITED" -lt 600 ]; then
+        # A failed restoration or sync keeps the original 600s hold budget.
+        sd_restore_ro || { echo "WARNING: will retry SD restoration on exit" >&2; clean_ok=0; }
+        sync || clean_ok=0
+        if [ "$clean_ok" = 1 ]; then
+            echo "=== install completed (elapsed=${WAITED}s); holding ${HOLD_AFTER_SUCCESS_S}s before exit ===" >> "$LOGDIR/00_entry.log" 2>&1
+            sleep "$HOLD_AFTER_SUCCESS_S"
+        elif [ "$WAITED" -lt 600 ]; then
             # Keep the original total hold budget, not another 600 seconds.
             sleep $((600 - WAITED))
         fi

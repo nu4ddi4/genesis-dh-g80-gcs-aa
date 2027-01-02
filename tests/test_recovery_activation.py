@@ -59,9 +59,9 @@ printf 'done\\n' >> history
 
 
 class AppUpgradeWait(unittest.TestCase):
-    def simulate(self, run_for, rc):
+    def simulate(self, run_for, rc, restore_fail=False, retire_fail=False, sync_fail=False):
         data = (BASE / "AppUpgrade").read_text()
-        block = data[data.index('if [ "$MODE" = "install_v1" ]; then\n    WAITED=0'):]
+        block = data[data.index('# Hold AppUpgrade so stock AppSettings does not trigger premature reboot.'):]
         with tempfile.TemporaryDirectory() as td:
             script = """
 MODE=install_v1
@@ -69,25 +69,99 @@ RUN_PID=123
 RUN_FOR=$2
 RETURN_RC=$3
 LOGDIR=$1
+RESTORE_FAIL=$4
+RETIRE_FAIL=$5
+SYNC_FAIL=$6
 elapsed=0
 kill() { [ "$elapsed" -lt "$RUN_FOR" ]; }
 sleep() { elapsed=$((elapsed + $1)); printf '%s\\n' "$elapsed" > "$LOGDIR/elapsed"; }
 wait() { return "$RETURN_RC"; }
-sd_restore_ro() { :; }
-retire_install_triggers() { printf '%s\\n' "$RUN_RC" > "$LOGDIR/retire_called"; }
+sync() { printf 'sync\\n' >> "$LOGDIR/sync_calls"; [ "$SYNC_FAIL" = 1 ] && return 1; return 0; }
+sd_restore_ro() { [ "$RESTORE_FAIL" = 1 ] && return 1; return 0; }
+retire_install_triggers() { printf '%s\\n' "$RUN_RC" > "$LOGDIR/retire_called"; [ "$RETIRE_FAIL" = 1 ] && return 1; return 0; }
 """ + block
-            r = subprocess.run(["/bin/dash", "-c", script, "fixture", td, str(run_for), str(rc)],
+            argv = ["fixture", td, str(run_for), str(rc), "1" if restore_fail else "0",
+                    "1" if retire_fail else "0", "1" if sync_fail else "0"]
+            r = subprocess.run(["/bin/dash", "-c", script] + argv,
                                capture_output=True, text=True, check=False)
-            return r.returncode, int((Path(td) / "elapsed").read_text())
+            d = Path(td)
+            log = (d / "00_entry.log").read_text() if (d / "00_entry.log").exists() else ""
+            syncs = (d / "sync_calls").read_text().splitlines() if (d / "sync_calls").exists() else []
+            retire_rc = (d / "retire_called").read_text().strip() if (d / "retire_called").exists() else ""
+            return {"rc": r.returncode, "elapsed": int((d / "elapsed").read_text()),
+                    "log": log, "syncs": syncs, "retire_rc": retire_rc}
 
-    def test_success_total_600_not_double(self):
-        self.assertEqual(self.simulate(150, 0), (0, 600))
+    def test_success_short_hold_60s_after_completion(self):
+        out = self.simulate(150, 0)
+        self.assertEqual((out["rc"], out["elapsed"]), (0, 210))
+        self.assertIn("=== install completed (elapsed=150s); holding 60s before exit ===", out["log"])
+        self.assertNotIn("still active after 600s", out["log"])
+        self.assertEqual(out["retire_rc"], "0")
+        self.assertEqual(out["syncs"], ["sync"])
 
     def test_failure_short_delay(self):
-        self.assertEqual(self.simulate(150, 1), (0, 170))
+        out = self.simulate(150, 1)
+        self.assertEqual((out["rc"], out["elapsed"]), (0, 170))
+        self.assertIn("=== install failed (rc=1); short 20s wait ===", out["log"])
+        self.assertNotIn("install completed", out["log"])
 
     def test_active_update_at_600_retains_protection_until_end(self):
-        self.assertEqual(self.simulate(650, 0), (0, 650))
+        out = self.simulate(650, 0)
+        self.assertEqual((out["rc"], out["elapsed"]), (0, 710))
+        self.assertIn("=== installer still active after 600s; holding for safe completion ===", out["log"])
+        self.assertIn("=== install completed (elapsed=650s); holding 60s before exit ===", out["log"])
+
+    def test_restore_failure_keeps_original_600s_budget(self):
+        out = self.simulate(150, 0, restore_fail=True)
+        self.assertEqual((out["rc"], out["elapsed"]), (0, 600))
+        self.assertNotIn("install completed", out["log"])
+
+    def test_retire_failure_keeps_original_600s_budget(self):
+        out = self.simulate(150, 0, retire_fail=True)
+        self.assertEqual((out["rc"], out["elapsed"]), (0, 600))
+        self.assertNotIn("install completed", out["log"])
+
+    def test_sync_failure_keeps_original_600s_budget(self):
+        out = self.simulate(150, 0, sync_fail=True)
+        self.assertEqual((out["rc"], out["elapsed"]), (0, 600))
+        self.assertNotIn("install completed", out["log"])
+
+
+class InstallerElapsed(unittest.TestCase):
+    def run_tail(self, start_ts, end_ts):
+        data = (BASE / "install_gcs_v1.sh").read_text()
+        tail = data[data.index("printf '%s\\n' \"STAGING_VERIFIED=1\" || exit 1"):]
+        with tempfile.TemporaryDirectory() as td:
+            script = """
+LOGDIR=$1
+START_TS=$2
+END_EPOCH=$3
+SD_APPUPGRADE_MD5=
+date() {
+    if [ "$1" = "+%s" ]; then echo "$END_EPOCH"; else echo "Sat Jan  2 20:30:12 KST 2027"; fi
+}
+sync() { printf 'sync\\n' >> "$LOGDIR/sync_calls"; }
+log() { printf '%s\\n' "$1" >> "$LOGDIR/install_v1_report.txt"; echo "$1"; }
+""" + tail
+            r = subprocess.run(["/bin/dash", "-c", script, "fixture", td, str(start_ts), str(end_ts)],
+                               capture_output=True, text=True, check=False)
+            d = Path(td)
+            report = (d / "install_v1_report.txt").read_text() if (d / "install_v1_report.txt").exists() else ""
+            syncs = (d / "sync_calls").read_text().splitlines() if (d / "sync_calls").exists() else []
+            return r.returncode, r.stdout.splitlines(), report.splitlines(), syncs
+
+    def test_end_line_reports_timestamp_and_elapsed_seconds(self):
+        rc, stdout, report, syncs = self.run_tail(1000, 1066)
+        self.assertEqual(rc, 0)
+        self.assertIn("STAGING_VERIFIED=1", stdout)
+        self.assertEqual(report[-1], "End: Sat Jan  2 20:30:12 KST 2027 (elapsed=66s)")
+        self.assertEqual(syncs, ["sync"])
+
+    def test_unavailable_epoch_falls_back_to_unknown(self):
+        rc, stdout, report, syncs = self.run_tail(0, 0)
+        self.assertEqual(rc, 0)
+        self.assertEqual(report[-1], "End: Sat Jan  2 20:30:12 KST 2027 (elapsed=unknown)")
+        self.assertEqual(syncs, ["sync"])
 
 
 if __name__ == "__main__":
