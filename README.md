@@ -10,11 +10,13 @@ Open-source, **DMCA-safe** persistent overlay installer, native C HUD/cluster br
 
 ---
 
+> **복구 안정화 개발 브랜치:** 실차 설치 권장 상태가 아닙니다. [개발 목표와 수용 기준](docs/RECOVERY_GOAL.md)을 먼저 읽으세요.
+
 ## 주요 기능 (Release `v1.2.3`)
 
 - **Windows 1-Click GUI 빌더 (`GenesisDH_Builder.exe` — WSL/터미널 불필요)**
   - 순수 Python 기반 LGU RSA+AES 복호화 + Partclone v1 + 읽기 전용 Ext4 파서 (`tools/native_extractor.py`)
-  - **임시 3.2 GB 이미지 미생성**, **WSL·Linux·관리자 권한 불필요**, 약 **20초** 만에 20/20 MD5 검증 SD 카드 패키지 생성
+  - **임시 3.2 GB 이미지 미생성**, **WSL·Linux·관리자 권한 불필요**, 약 **20초** 만에 23/23 MD5 검증 SD 카드 패키지 생성
   - GitHub Actions CI가 `libaa_hud_bridge.so`, `libnavi_tbt_guard.so`(오픈소스 MIT)와 `GenesisDH_Builder.exe`를 자동 빌드·테스트·배포
 - **Android Auto 화면 크기(DPI) 조절 (`v49` 신기능)**
   - `VideoSink::addSupportedConfiguration` 런타임 후킹으로 **100~260 DPI** 자유 조절 (`190`: 패치 기본값·추천, `240`: 순정 기본값, `160`: Coolwalk 넓은 분할화면)
@@ -37,10 +39,10 @@ Open-source, **DMCA-safe** persistent overlay installer, native C HUD/cluster br
   - `곡명 - 아티스트`, 실시간 재생 위치 동기화, 트랙 히스토리/이전곡 지원
   - 계기판 지원 BMP 기호(`×`, `♡`, `˚` 등) 허용, 미지원 문자 포함 필드 제외 및 모두 제외 시 `Android Auto 미디어` 표시
   - 계기판 실측 비례 글자폭 기반 마키 스크롤 (`214 / 186`)
-- **Zero-Brick 영구 설치 & 3중 안전장치**
+- **영구 설치 & 다중 복구 안전장치 (복구 불능 제로 보장 아님)**
   - `/boot`, BIOS, MICOM, I-BOX, 순정 `/app`, 순정 `BIN/APPNAVI` **무수정**
   - `/usr_data/dh_gcs_v1` 격리 오버레이 + `/etc/rc.d/rc.sysinit` 가역적 1줄 훅 (`.dh_orig` 원본 백업)
-  - 1-Click 완전 삭제(`UNINSTALL_GCS`), 임시 순정 부팅(`DISABLE_GCS`), 3회 실패 자동 복구(Watchdog)
+  - 검증된 순정 시작 파일 복원(`UNINSTALL_GCS`, 복구 자료 보존), 임시 순정 부팅(`DISABLE_GCS`), 3회 실패 자동 복구(Watchdog)
 
 ---
 
@@ -74,9 +76,14 @@ genesis-dh-g80-gcs-aa/
 ### 방법 1 (추천): Windows 1-Click GUI (`.exe` — WSL·설치 불필요)
 
 1. 현대자동차 내비게이션 업데이터로 `GENESIS_G80_2018_DIS_GCS` 폴더를 다운로드합니다.
-2. [GitHub Releases](https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/releases/latest)에서 **`GenesisDH_Builder.exe`** 를 내려받아 실행합니다.
-3. `GENESIS_G80_2018_DIS_GCS` 폴더 선택 → **Android Auto DPI 프리셋 선택** (기본: `190` 패치 기본값) → **[SD 카드 패키지 생성]** 클릭.
-4. 약 **20초** 후 `sd_output\` 폴더에 **20/20 MD5 검증**이 완료된 SD 카드 파일이 생성됩니다.
+2. 해당 개발 브랜치의 Windows EXE를 빌드한 뒤 실행합니다. 기존 upstream 릴리스 EXE에는 이 개발판 UX가 포함되어 있지 않습니다.
+3. 다운로드한 펌웨어 폴더 또는 그 상위 폴더를 선택합니다. 지원 버전과 필수 파일 4개를 확인합니다.
+4. PC 저장 위치를 선택하고 DPI(기본값 190 권장)를 설정한 뒤 **[SD 카드 패키지 생성]**을 클릭합니다.
+5. 23/23 MD5 검증이 끝나면 날짜가 포함된 새 완성 폴더를 엽니다. 이전 결과는 덮어쓰지 않으며 오류가 발생하면 완성본으로 저장하지 않습니다.
+
+**개발판 주의:** 이 경로는 PC 패키지 준비 전용입니다. 실차 설치·복구 승인이 아니며 순정 SD와 공식 다운로드를 별도로 보존하세요. 빌드 중에는 입력 변경을 막고, 창 닫기는 확인합니다(기본값은 계속 기다리기). 검증 후 이동이 실패하면 보존 경로를 안내합니다. 기존 SD 점검과 로그 수집 기능은 유지됩니다.
+
+온라인 업데이트 개발판은 [동의 기반 업데이트 안내](docs/BUILDER_ONLINE_UPDATE.md)를 확인하세요. Windows 실제 EXE 교체 시험은 아직 수행하지 않았으며, 릴리스 발행 및 차량 검증과 별개입니다.
 
 *(Python 소스에서 직접 실행하려면 `pip install cryptography` 후 `python tools/gui_builder.py` 또는 `python tools/build_sd_native.py --g80-dir <경로> --bridge-dir <브릿지폴더> --aa-dpi 190`을 실행하세요.)*
 
@@ -96,7 +103,7 @@ sudo apt install -y libdbus-1-3:i386
 2. `HU/images/NP/rootfs.img`를 복호화해 필요한 파일만 직접 추출(네이티브 빌더는 3.2 GB 임시 파일 0개)
 3. 선언형 패치(`patches/binary_patches.json`, `patches/asound_patch.json`) 적용 및 **15/15 비트-정확 MD5 검증**
 4. 오픈소스 `libaa_hud_bridge.so`, `libnavi_tbt_guard.so` 스테이징/빌드(엄격한 32비트 ABI 게이트 + 단위/실제 D-Bus 테스트)
-5. 결정론적(deterministic) tar 패키지 생성, `install_gcs_v1.sh`의 빌드 종속 MD5 5개 자동 갱신, `AA_DPI.txt` 생성, **20/20 전체 MD5 검증**
+5. 결정론적(deterministic) tar 패키지 생성, `install_gcs_v1.sh`의 빌드 종속 MD5 8개 자동 갱신, `AA_DPI.txt` 생성, **23/23 전체 MD5 검증**
 
 ---
 
@@ -126,14 +133,14 @@ sudo apt install -y libdbus-1-3:i386
 1. `sd_output/` 안의 **모든 파일**을 기존 DH SD 카드 최상위(루트)에 복사합니다.  
    *(기존 지도 데이터와 순정 `BIN/APPNAVI`, `LIB`는 절대 삭제하지 마세요. 모든 DH 맵 버전을 자동 지원합니다.)*
 2. 차량에 SD 카드를 삽입하고 `[설정 → 일반 → SW 정보/업데이트 → 업데이트]`를 누릅니다.
-3. 설치와 자동 재부팅이 완료되면 G80 2018 GCS UI와 Android Auto가 바로 동작합니다.
+3. 설치기는 검증된 후보를 스테이징합니다. 개발판에서는 강제 재부팅하지 않습니다. 결과를 확인하고 정차 상태에서 재시작해야 시험 부팅이 가능합니다.
 
 ### 2. 기존 `v1.0` ~ `v1.2.2` 설치 차량 업그레이드
-이전 버전(`v1.0`–`v1.2.2`)의 `UIStateManagerDaemon`은 순정 DH `.lge.upgrade.xml`을 거부하므로 이번 1회만 아래 순서로 진행합니다. (`v1.2.3` 이후 버전부터는 `DISABLE_GCS` 없이 바로 업데이트됩니다.)
+복구 개발판은 모든 업데이트를 순정 상태에서 스테이징합니다. 기존 설치가 있으면 `DISABLE_GCS`로 순정 부팅한 상태에서만 진행합니다.
 1. SD 카드 최상위에 `sd_output/`의 모든 파일과 함께 빈 파일 **`DISABLE_GCS`** 를 만듭니다.
 2. 1회 리셋/재부팅하면 순정 DH로 부팅됩니다.
 3. `[설정 → 일반 → SW 정보/업데이트 → 업데이트]`를 누릅니다.
-4. 설치기(`install_gcs_v1.sh`)가 자동으로 `DISABLE_GCS`를 `DISABLE_GCS.done`으로 해제하고 **영구 `v1.2.3`** 로 재부팅합니다.
+4. 설치기는 `DISABLE_GCS`를 자동 해제하지 않습니다. 검증된 스테이징 결과를 확인한 후 정차 상태에서 마커를 제거하고 별도로 재시작합니다.
 
 ---
 
@@ -144,8 +151,8 @@ SD 카드 최상위에 빈 파일을 넣고 재부팅(또는 리셋)하면 화�
 | 파일명 | 동작 |
 | :--- | :--- |
 | `DISABLE_GCS` | 오버레이를 건너뛰고 **순정 DH**로 임시 부팅 (오버레이 유지) |
-| `UNINSTALL_GCS` | `/etc/rc.d/rc.sysinit` 원본 복원 + `/usr_data/dh_gcs_v1` 완전 삭제 후 **공장 순정 원복** |
-| `RESET_GCS_WATCHDOG` | 자동 복구 카운터(`.boot_fail_count`)를 0으로 초기화 |
+| `UNINSTALL_GCS` | `/etc/rc.d/rc.sysinit` 원본 복원·검증 후 순정 부팅 (개발판은 복구 파일 보존) |
+| `RESET_GCS_WATCHDOG` | 자동 복구 카운터(`.boot_fail_count`)를 0으로 초기화한 뒤 마커를 `.done`으로 개명(1회성) |
 | `GCS_DIAG` | 콜드부팅 진단 스냅샷을 `proj_logs/v1_cold_boot_diag.txt`에 저장 |
 
 자세한 내용은 [docs/SAFETY_AND_RECOVERY.md](docs/SAFETY_AND_RECOVERY.md)를 참고하세요.
@@ -155,7 +162,7 @@ SD 카드 최상위에 빈 파일을 넣고 재부팅(또는 리셋)하면 화�
 ## 버그 제보 방법
 
 1. `GenesisDH_Builder.exe`에서 **`[SD에 GCS_DIAG 만들기]`** 를 누릅니다 (또는 SD 카드 최상위에 빈 파일 `GCS_DIAG` 생성).
-2. 차량에서 평소처럼 주행하며 증상을 재현합니다. *(부팅 +35초 스냅샷 + 30초마다 주행 로그 자동 백업, `GCS_DIAG` 없으면 SD 쓰기 0회)*
+2. 차량에서 평소처럼 주행하며 증상을 재현합니다. *(요청된 부팅 스냅샷만 저장; 주행 중 30초 주기 SD 쓰기 제거)*
 3. SD 카드를 PC에 꽂고 **`[버그 로그 묶기 (.zip)]`** 를 눌러 `bug_report_*.zip`을 생성합니다. *(전화번호 자동 마스킹)*
 4. **`[GitHub 버그 제보 열기]`** → `🐛 버그 제보` 선택 → 양식 작성 및 `.zip` 파일 드래그 앤 드롭.
 
@@ -174,7 +181,7 @@ SD 카드 최상위에 빈 파일을 넣고 재부팅(또는 리셋)하면 화�
 
 `genesis-dh-g80-gcs-aa` provides an open-source, DMCA-safe persistent overlay installer, native 32-bit i386 `LD_PRELOAD` HUD/cluster TBT & iPod media bridges, declarative binary patch manifests, and a 1-click PC SD-card package builder to run **2018 G80 GCS (`DHPE.KOR.SOP.03.057`) + Android Auto** on **2014–2015 Genesis DH (DIS 2.0)**.
 
-No proprietary Hyundai/Genesis/LG firmware, binaries, PDFs, or keys are distributed. Supply your own official `GENESIS_G80_2018_DIS_GCS` download from Hyundai Navigation Updater and run `tools/build_sd_package.sh` (or `tools\build_sd_package.bat` on Windows/WSL2). All modifications live inside `/usr_data/dh_gcs_v1` with a single reversible hook line in `/etc/rc.d/rc.sysinit` and 3-layer zero-brick protection (`UNINSTALL_GCS`, `DISABLE_GCS`, 3-strike watchdog).
+No proprietary Hyundai/Genesis/LG firmware, binaries, PDFs, or keys are distributed. Supply your own official `GENESIS_G80_2018_DIS_GCS` download from Hyundai Navigation Updater and run `tools/build_sd_package.sh` (or `tools\build_sd_package.bat` on Windows/WSL2). All modifications live inside `/usr_data/dh_gcs_v1` with a single reversible hook line in `/etc/rc.d/rc.sysinit` and layered recovery (not a guarantee against bricking) (`UNINSTALL_GCS`, `DISABLE_GCS`, 3-strike watchdog).
 
 ## License
 
