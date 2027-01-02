@@ -76,9 +76,12 @@ genesis-dh-g80-gcs-aa/
 ### 방법 1 (추천): Windows 1-Click GUI (`.exe` — WSL·설치 불필요)
 
 1. 현대자동차 내비게이션 업데이터로 `GENESIS_G80_2018_DIS_GCS` 폴더를 다운로드합니다.
-2. [GitHub Releases](https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/releases/latest)에서 **`GenesisDH_Builder.exe`** 를 내려받아 실행합니다.
-3. `GENESIS_G80_2018_DIS_GCS` 폴더 선택 → **Android Auto DPI 프리셋 선택** (기본: `190` 패치 기본값) → **[SD 카드 패키지 생성]** 클릭.
-4. 약 **20초** 후 `sd_output\` 폴더에 **23/23 MD5 검증**이 완료된 SD 카드 파일이 생성됩니다.
+2. 해당 개발 브랜치의 Windows EXE를 빌드한 뒤 실행합니다. 기존 upstream 릴리스 EXE에는 이 개발판 UX가 포함되어 있지 않습니다.
+3. 다운로드한 펌웨어 폴더 또는 그 상위 폴더를 선택합니다. 지원 버전과 필수 파일 4개를 확인합니다.
+4. PC 저장 위치를 선택하고 DPI(기본값 190 권장)를 설정한 뒤 **[SD 카드 패키지 생성]**을 클릭합니다.
+5. 23/23 MD5 검증이 끝나면 날짜가 포함된 새 완성 폴더를 엽니다. 이전 결과는 덮어쓰지 않으며 오류가 발생하면 완성본으로 저장하지 않습니다.
+
+**개발판 주의:** 이 경로는 PC 패키지 준비 전용입니다. 실차 설치·복구 승인이 아니며 순정 SD와 공식 다운로드를 별도로 보존하세요. 빌드 중에는 입력 변경과 창 닫기를 막습니다. 기존 SD 점검과 로그 수집 기능은 유지됩니다.
 
 *(Python 소스에서 직접 실행하려면 `pip install cryptography` 후 `python tools/gui_builder.py` 또는 `python tools/build_sd_native.py --g80-dir <경로> --bridge-dir <브릿지폴더> --aa-dpi 190`을 실행하세요.)*
 

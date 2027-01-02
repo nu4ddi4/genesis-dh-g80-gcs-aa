@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 import queue
-import re
 import subprocess
 import sys
 import threading
@@ -26,9 +25,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from build_sd_native import run_build  # noqa: E402
+from builder_workflow import build_verified_package, select_firmware, validate_output_parent  # noqa: E402
 from collect_logs import check_sd_card, collect_bug_report_zip, create_gcs_diag_marker  # noqa: E402
 
-APP_TITLE = "Genesis DH → G80 2018 GCS + Android Auto SD Builder (v1.2.3)"
+APP_TITLE = "제네시스 DH 안드로이드 오토 · SD 패키지 준비 (개발판)"
 GITHUB_ISSUES_URL = "https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/issues/new/choose"
 
 DPI_PRESETS: list[tuple[str, int | None]] = [
@@ -59,15 +59,16 @@ class BuilderApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("720x660")
-        self.minsize(640, 580)
+        self.geometry("850x760")
+        self.minsize(700, 670)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
         self._running = False
-
-        default_out = Path.cwd() / "sd_output"
-        if getattr(sys, "frozen", False):
-            default_out = Path(sys.executable).resolve().parent / "sd_output"
+        self._last_output: Path | None = None
+        self._mutable_controls: list[ttk.Widget] = []
+        documents = Path.home() / "Documents"
+        default_out = (documents if documents.is_dir() else Path.home()) / "GenesisDH_packages"
 
         self.g80_var = tk.StringVar()
         self.out_var = tk.StringVar(value=str(default_out))
@@ -78,47 +79,55 @@ class BuilderApp(tk.Tk):
 
         self._build_ui()
         self.g80_var.trace_add("write", lambda *_: self._validate_g80_hint())
+        self.out_var.trace_add("write", lambda *_: self._validate_g80_hint())
+        self._validate_g80_hint()
         self.after(100, self._poll_events)
 
     def _build_ui(self) -> None:
-        pad = {"padx": 12, "pady": 6}
         container = ttk.Frame(self, padding=12)
         container.pack(fill="both", expand=True)
 
         # Header
         hdr = ttk.Label(
             container,
-            text="Genesis DH (DIS 2.0) → G80 2018 GCS + Android Auto",
+            text="제네시스 DH · Android Auto 패키지 만들기",
             font=("Segoe UI", 13, "bold"),
         )
         hdr.pack(anchor="w", pady=(0, 2))
         sub = ttk.Label(
             container,
-            text="WSL·터미널 없이 Windows에서 바로 SD 카드 패키지를 생성합니다. (DMCA-safe · 공식 펌웨어 직접 지정)",
+            text="① 공식 G80 펌웨어 선택  →  ② PC 저장 폴더 선택  →  ③ 패키지 검증 및 생성",
             foreground="#444444",
         )
-        sub.pack(anchor="w", pady=(0, 10))
+        sub.pack(anchor="w", pady=(0, 4))
+        ttk.Label(container, text="개발판: QEMU 복구 시험 통과 · 실차 검증 전 · 실제 SD에 자동 설치하지 않습니다.",
+                  foreground="#a33b00", wraplength=660).pack(anchor="w", pady=(0, 8))
 
         # Section 1: G80 source folder
-        f1 = ttk.LabelFrame(container, text="1. 공식 G80 2018 펌웨어 폴더 (GENESIS_G80_2018_DIS_GCS)", padding=10)
+        f1 = ttk.LabelFrame(container, text="1. 공식 G80 2018 펌웨어 (다운로드된 상위 폴더도 선택 가능)", padding=10)
         f1.pack(fill="x", pady=5)
         row1 = ttk.Frame(f1)
         row1.pack(fill="x")
-        ttk.Entry(row1, textvariable=self.g80_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ttk.Button(row1, text="찾아보기...", command=self._browse_g80).pack(side="right")
-        self.g80_hint = ttk.Label(f1, textvariable=self.g80_check_var, foreground="#0a7d32")
+        self.source_entry = ttk.Entry(row1, textvariable=self.g80_var)
+        self.source_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.source_btn = ttk.Button(row1, text="찾아보기...", command=self._browse_g80)
+        self.source_btn.pack(side="right")
+        self.g80_hint = ttk.Label(f1, textvariable=self.g80_check_var, foreground="#0a7d32", wraplength=640)
         self.g80_hint.pack(anchor="w", pady=(4, 0))
 
         # Section 2: Output folder
-        f2 = ttk.LabelFrame(container, text="2. 출력 폴더 (생성된 모든 파일을 SD 카드 최상위에 복사)", padding=10)
+        f2 = ttk.LabelFrame(container, text="2. PC 저장 위치 (완성본은 별도 새 폴더에 저장)", padding=10)
         f2.pack(fill="x", pady=5)
         row2 = ttk.Frame(f2)
         row2.pack(fill="x")
-        ttk.Entry(row2, textvariable=self.out_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ttk.Button(row2, text="찾아보기...", command=self._browse_out).pack(side="right")
+        self.output_entry = ttk.Entry(row2, textvariable=self.out_var)
+        self.output_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.output_btn = ttk.Button(row2, text="찾아보기...", command=self._browse_out)
+        self.output_btn.pack(side="right")
+        ttk.Label(f2, text="공식 펌웨어 또는 SD 카드에 직접 덮어쓰지 않습니다. 기존 결과도 유지합니다.", foreground="#555555", wraplength=650).pack(anchor="w", pady=(4, 0))
 
         # Section 3: Android Auto DPI
-        f3 = ttk.LabelFrame(container, text="3. Android Auto 화면 크기 (DPI 설정)", padding=10)
+        f3 = ttk.LabelFrame(container, text="3. 화면 크기 (선택 사항 · 기본값 권장)", padding=10)
         f3.pack(fill="x", pady=5)
         row3 = ttk.Frame(f3)
         row3.pack(fill="x")
@@ -138,7 +147,7 @@ class BuilderApp(tk.Tk):
         ttk.Label(
             f3,
             text="※ 설치 후에도 SD 카드 최상위의 AA_DPI.txt 숫자(100~260)만 바꾸면 재설치 없이 즉시 DPI를 변경할 수 있습니다.",
-            foreground="#555555",
+            foreground="#555555", wraplength=650,
         ).pack(anchor="w", pady=(6, 0))
 
         # Section 4: Actions & Progress
@@ -146,9 +155,10 @@ class BuilderApp(tk.Tk):
         act.pack(fill="x", pady=(10, 6))
         self.build_btn = ttk.Button(act, text="SD 카드 패키지 생성", command=self._start_build)
         self.build_btn.pack(side="left")
-        self.open_btn = ttk.Button(act, text="출력 폴더 열기", command=lambda: open_folder(Path(self.out_var.get())))
+        self.open_btn = ttk.Button(act, text="완성 폴더 열기", command=self._open_last_output, state="disabled")
         self.open_btn.pack(side="left", padx=8)
-        ttk.Label(act, textvariable=self.status_var).pack(side="left", padx=8)
+        ttk.Button(act, text="복구 안내", command=self._show_recovery).pack(side="left", padx=4)
+        ttk.Label(container, textvariable=self.status_var, wraplength=680).pack(anchor="w", pady=(0, 4))
 
         self.progress = ttk.Progressbar(container, maximum=100, mode="determinate")
         self.progress.pack(fill="x", pady=(0, 8))
@@ -159,13 +169,16 @@ class BuilderApp(tk.Tk):
         # Section 4: Bug Report & Diagnostic Logs
         f4 = ttk.LabelFrame(container, text="4. SD 점검 · 버그 제보 및 진단 로그 (선택)", padding=8)
         f4.pack(fill="x", pady=(8, 0))
-        ttk.Button(f4, text="SD 카드 점검", command=self._check_sd_card).pack(side="left", padx=(0, 8))
-        ttk.Button(f4, text="SD에 GCS_DIAG 만들기", command=self._create_diag_marker).pack(side="left")
-        ttk.Button(f4, text="버그 로그 묶기 (.zip)", command=self._collect_logs).pack(side="left", padx=8)
-        ttk.Button(f4, text="GitHub 버그 제보 열기", command=lambda: webbrowser.open(GITHUB_ISSUES_URL)).pack(side="left")
-        ttk.Label(f4, text="  ※ 전화번호 자동 마스킹", foreground="#666666").pack(side="left", padx=4)
+        self.check_btn = ttk.Button(f4, text="SD 읽기 전용 점검", command=self._check_sd_card)
+        self.diag_btn = ttk.Button(f4, text="진단 마커 만들기", command=self._create_diag_marker)
+        self.logs_btn = ttk.Button(f4, text="로그 ZIP 만들기", command=self._collect_logs)
+        for btn in (self.check_btn, self.diag_btn, self.logs_btn):
+            btn.pack(side="left", padx=3)
+        ttk.Button(f4, text="GitHub 제보", command=lambda: webbrowser.open(GITHUB_ISSUES_URL)).pack(side="left", padx=3)
+        self._mutable_controls = [self.source_entry, self.source_btn, self.output_entry,
+                                  self.output_btn, self.dpi_combo, self.custom_spin,
+                                  self.check_btn, self.diag_btn, self.logs_btn]
 
-        del pad
 
     def _browse_g80(self) -> None:
         chosen = filedialog.askdirectory(title="GENESIS_G80_2018_DIS_GCS 폴더 선택")
@@ -181,7 +194,11 @@ class BuilderApp(tk.Tk):
         sd = filedialog.askdirectory(title="점검할 Genesis DH SD 카드 최상위 폴더 선택")
         if not sd:
             return
-        ok, lines = check_sd_card(Path(sd))
+        try:
+            ok, lines = check_sd_card(Path(sd))
+        except Exception as exc:
+            messagebox.showerror("SD 점검 실패", str(exc))
+            return
         report = "\n".join(lines)
         self._append_log("[SD CHECK]\n" + report)
         if ok:
@@ -194,12 +211,18 @@ class BuilderApp(tk.Tk):
         if not sd:
             return
         try:
+            ok, lines = check_sd_card(Path(sd))
+            if not ok:
+                messagebox.showwarning("SD 점검 필요", "\n".join(lines))
+                return
+            if not messagebox.askyesno("진단 파일 생성", "선택한 SD에 GCS_DIAG 파일 하나를 생성합니다. 계속할까요?"):
+                return
             marker = create_gcs_diag_marker(Path(sd))
             self._append_log(f"[DIAG] 생성됨: {marker}")
             messagebox.showinfo(
                 "GCS_DIAG 생성 완료",
                 f"SD 카드에 진단 마커가 생성되었습니다:\n{marker}\n\n"
-                "차량에서 주행하며 증상을 재현한 뒤 PC로 돌아와 [버그 로그 묶기 (.zip)]를 실행해 주세요.",
+                "안전하게 정차한 상태에서 가능한 증상만 재현한 뒤 PC로 돌아와 [버그 로그 묶기 (.zip)]를 실행해 주세요.",
             )
         except Exception as exc:
             messagebox.showerror("GCS_DIAG 생성 실패", str(exc))
@@ -224,7 +247,7 @@ class BuilderApp(tk.Tk):
 
     def _toggle_custom_dpi(self) -> None:
         selected = self.dpi_label_var.get()
-        is_custom = selected == DPI_PRESETS[-1][0]
+        is_custom = not self._running and selected == DPI_PRESETS[-1][0]
         self.custom_spin.configure(state="normal" if is_custom else "disabled")
 
     def _selected_dpi(self) -> int | None:
@@ -240,16 +263,49 @@ class BuilderApp(tk.Tk):
         return None
 
     def _validate_g80_hint(self) -> None:
-        p = Path(self.g80_var.get().strip())
-        if not self.g80_var.get().strip():
-            self.g80_check_var.set("")
+        if self._running:
             return
-        if (p / "AppUpgrade").is_file() and (p / "HU" / "images" / "NP" / "rootfs.img").is_file():
-            self.g80_hint.configure(foreground="#0a7d32")
-            self.g80_check_var.set("✓ 공식 G80 2018 펌웨어 파일 확인됨 (AppUpgrade / rootfs.img)")
+        try:
+            source, version = select_firmware(self.g80_var.get())
+            validate_output_parent(self.out_var.get(), source)
+        except (ValueError, OSError) as exc:
+            self.g80_hint.configure(foreground="#a33b00")
+            self.g80_check_var.set(str(exc))
+            self.build_btn.configure(state="disabled")
         else:
-            self.g80_hint.configure(foreground="#c0392b")
-            self.g80_check_var.set("✗ AppUpgrade 또는 HU/images/NP/rootfs.img를 찾을 수 없습니다.")
+            self.g80_hint.configure(foreground="#0a7d32")
+            self.g80_check_var.set(f"지원 버전 확인: {version} · 필수 파일 4개 확인 (전체 무결성은 생성 중 검사)")
+            self.build_btn.configure(state="normal")
+
+    def _set_running(self, running: bool) -> None:
+        self._running = running
+        for control in self._mutable_controls:
+            control.configure(state="disabled" if running else "normal")
+        self.dpi_combo.configure(state="disabled" if running else "readonly")
+        self._toggle_custom_dpi()
+        self.open_btn.configure(state="normal" if not running and self._last_output else "disabled")
+        if running:
+            self.build_btn.configure(state="disabled")
+        else:
+            self._validate_g80_hint()
+
+    def _open_last_output(self) -> None:
+        if self._last_output is not None:
+            open_folder(self._last_output)
+
+    def _on_close(self) -> None:
+        if self._running:
+            messagebox.showinfo("생성 진행 중", "검증이 완료될 때까지 기다려 주세요. 차량/SD에는 쓰지 않으며 완성본만 공개됩니다.")
+            return
+        self.destroy()
+
+    def _show_recovery(self) -> None:
+        messagebox.showinfo("복구 안내 (개발판)",
+            "실차 검증 전 개발판입니다. 현재 순정 SD와 펌웨어는 보존하세요.\n\n"
+            "DISABLE_GCS: GCS를 잠시 비활성화하고 순정 부팅을 요청합니다.\n"
+            "UNINSTALL_GCS: 순정 시작 파일 복원을 요청합니다. 복구 파일은 보존됩니다.\n\n"
+            "이 GUI는 실제 차량 설치나 복구 실행을 하지 않습니다. 이상 증상이 있거나 복구가 확인되지 않으면 "
+            "순정을 유지하고 정비 지원을 받으세요. 물리 저장장치 고장 및 정전 내구성은 보증되지 않습니다.")
 
     def _append_log(self, msg: str) -> None:
         self.log_box.configure(state="normal")
@@ -260,80 +316,66 @@ class BuilderApp(tk.Tk):
     def _start_build(self) -> None:
         if self._running:
             return
-        g80_str = self.g80_var.get().strip()
-        out_str = self.out_var.get().strip()
-        if not g80_str:
-            messagebox.showwarning("경로 필요", "공식 GENESIS_G80_2018_DIS_GCS 폴더를 먼저 선택해 주세요.")
-            return
         try:
+            source, version = select_firmware(self.g80_var.get())
+            parent = validate_output_parent(self.out_var.get(), source)
             aa_dpi = self._selected_dpi()
-        except Exception as exc:
-            messagebox.showerror("DPI 오류", str(exc))
+        except (ValueError, OSError) as exc:
+            messagebox.showerror("입력 확인", str(exc))
             return
-
-        out_path = Path(out_str)
-        if (out_path / "HU" / "images" / "NP" / "rootfs.img").is_file() and (out_path / ".lge.upgrade.xml").is_file():
-            xml_txt = (out_path / ".lge.upgrade.xml").read_text(encoding="utf-8", errors="replace")
-            if re.search(r"<version>\s*DHPE\.", xml_txt, re.IGNORECASE):
-                messagebox.showerror(
-                    "출력 폴더 확인 필요",
-                    "선택한 출력 폴더는 공식 G80 2018 (DHPE) 펌웨어 폴더로 보입니다.\n\n"
-                    "G80 2018 펌웨어 폴더나 차량 SD 카드에 직접 덮어쓰지 말고,\n"
-                    "빈 sd_output 폴더를 출력 위치로 지정해 주세요.",
-                )
-                return
-
-        self._running = True
-        self.build_btn.configure(state="disabled")
+        self._set_running(True)
         self.progress["value"] = 0
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
-        self.status_var.set("생성 중...")
+        self.status_var.set("1/6 · 공식 펌웨어 확인 중")
+        self._append_log(f"선택한 펌웨어: {version} ({source})")
+        self._append_log(f"PC 저장 위치: {parent}")
 
         def worker() -> None:
             try:
-                run_build(
-                    g80_dir=Path(g80_str),
-                    out_dir=Path(out_str),
-                    bridge_dir=None,
-                    aa_dpi=aa_dpi,
-                    progress_cb=lambda pct, msg: self._events.put(("progress", (pct, msg))),
-                )
-                self._events.put(("done", out_str))
+                result = build_verified_package(source, parent, aa_dpi, build=run_build,
+                    progress=lambda pct, msg: self._events.put(("progress", (pct, msg))))
+                self._events.put(("done", result))
             except Exception as exc:
                 self._events.put(("error", str(exc)))
 
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=worker, daemon=False).start()
 
     def _poll_events(self) -> None:
+        stages = ("공식 펌웨어 확인", "펌웨어 읽기", "패치 파일 생성",
+                  "브리지 준비", "패키지 묶기", "최종 23개 파일 검증")
         while True:
             try:
                 kind, payload = self._events.get_nowait()
             except queue.Empty:
                 break
             if kind == "progress":
-                pct, msg = payload  # type: ignore[misc]
-                self.progress["value"] = pct
+                pct, msg = payload
+                self.progress["value"] = min(99, max(float(self.progress["value"]), pct))
                 self._append_log(msg)
-                if msg.startswith("["):
-                    self.status_var.set(msg)
+                if msg.startswith("[") and len(msg) >= 5 and msg[1] in "123456" and msg[2:5] == "/6]":
+                    step = int(msg[1])
+                    self.status_var.set(f"{step}/6 · {stages[step-1]}")
             elif kind == "done":
-                self._running = False
-                self.build_btn.configure(state="normal")
-                self.status_var.set("완료! (23/23 MD5 검증 통과)")
-                out_path = Path(str(payload))
-                if messagebox.askyesno(
-                    "생성 완료",
-                    f"SD 카드 패키지 생성 및 23/23 MD5 검증이 완료되었습니다!\n\n{out_path}\n\n지금 출력 폴더를 열까요?",
-                ):
-                    open_folder(out_path)
+                self._last_output = Path(str(payload))
+                self._set_running(False)
+                self.progress["value"] = 100
+                self.status_var.set("완료 · 23/23 파일 검증 통과 (실차 설치 승인 아님)")
+                self._append_log(f"완성 폴더: {self._last_output}")
+                if messagebox.askyesno("PC 패키지 완성",
+                    f"23/23 MD5 파일 검사 통과!\n\n{self._last_output}\n\n"
+                    "이것은 PC용 검증 결과이며 실차 설치 승인은 아닙니다. 순정 SD를 보존하세요.\n\n"
+                    "완성 폴더를 열까요?"):
+                    self._open_last_output()
             elif kind == "error":
-                self._running = False
-                self.build_btn.configure(state="normal")
-                self.status_var.set("오류 발생")
+                self._set_running(False)
+                self.status_var.set("생성 실패 · 완성본으로 저장하지 않았습니다")
                 self._append_log(f"\n[ERROR] {payload}")
-                messagebox.showerror("빌드 실패", str(payload))
+                messagebox.showerror("빌드 실패",
+                    "공식 펌웨어 버전/다운로드 상태, 저장 공간, PC 경로를 확인하세요.\n"
+                    "기존 완성 패키지는 그대로 유지됩니다. .building_ 임시 폴더가 남아 있으면 사용하지 마세요.\n\n"
+                    f"상세 오류: {payload}")
         self.after(100, self._poll_events)
 
 
