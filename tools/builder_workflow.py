@@ -426,6 +426,13 @@ _SD_PRIOR_TEMPLATES = {
         "post_boot_v1.sh": "1f6b654eafe7cd656df67e9351c93958c6340d2177496ccabaf0b2ba828dc073",
         "recovery_guard_v1.sh": "aedb0ab28c85fb95d2342e7e49557d5a78ce8d9504edde2f5f1b59af15cdebc6",
     },
+    # v27.1.6, v27.1.7
+    "ad3b367b67afc3ad845cffc8735de452c5cde0d9c5499e3b64a4e926d622496f": {
+        "AppUpgrade": "0bcc3100eab5a119f23a39922a5d7e30d5c6ff7e355f99178984e51d1eea2ecc",
+        "boot_hook_v1.sh": "514a03cd2a185437f95138e3a45f95497f498c62a0716f5be7972397a0254638",
+        "post_boot_v1.sh": "1f6b654eafe7cd656df67e9351c93958c6340d2177496ccabaf0b2ba828dc073",
+        "recovery_guard_v1.sh": "aedb0ab28c85fb95d2342e7e49557d5a78ce8d9504edde2f5f1b59af15cdebc6",
+    },
 }
 
 _SD_REQUIRED_PACKAGE = frozenset((*_SD_PAYLOADS, "install_gcs_v1.sh", "AppUpgrade",
