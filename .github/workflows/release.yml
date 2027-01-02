@@ -76,7 +76,7 @@ jobs:
 
       - name: Syntax-check Python builder modules
         run: |
-          python -m py_compile tools/native_extractor.py tools/build_sd_native.py tools/collect_logs.py tools/gui_builder.py
+          python -m py_compile tools/native_extractor.py tools/build_sd_native.py tools/collect_logs.py tools/gui_builder.py tools/builder_workflow.py
 
       - name: Build GenesisDH_Builder.exe (PyInstaller single-file GUI)
         run: |
