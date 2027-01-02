@@ -1,6 +1,6 @@
 #!/bin/sh
 # Genesis DH -> G80 2018 GCS (DH18MY) Release v1.2.3 Reusable Persistent Installer
-# - Reusable on BOTH bench unit & real car (does NOT rename/delete INSTALL_GCS_V1!)
+# - AppUpgrade retires canonical SD triggers only after confirmed stage success; KEEP_INSTALLER opts out.
 # - Installs into isolated /usr_data/dh_gcs_v1 (does NOT touch sibling /usr_data/dh_proj_overlay!)
 # - Unifies ALL boot/standby/camera logo PNGs + FreezeFB=0 xorg.conf overlay for G80 2018 GCS boot logo
 # - Adds ONLY 1 reversible hook line to /etc/rc.d/rc.sysinit (backs up to .dh_orig first).
@@ -11,22 +11,96 @@ trap '' HUP TERM INT
 PATH=/sbin:/usr/sbin:/bin:/usr/bin:/app/bin
 export PATH
 
+# Epoch marker for the completion line written to install_v1_report.txt.
+START_TS=$(date +%s 2>/dev/null || echo 0)
+
 # Build-specific MD5s (auto-updated by tools/build_sd_package.py for each PC build)
 MD5_G80_OVERLAY_TAR="c79c71c410eb22e74cb41603116583f0"
 MD5_G80_PATCH_V3_TAR="baa83f3df74adcf612cfe86bf2481e5a"
 MD5_G80_MANUAL_TAR="f35ebfcf0c4de6a1627734961a5948a7"
 MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
+MD5_BOOT_HOOK_SH="beffc1704e41bc9fb04a34c06dd7ebd5"
+MD5_POST_BOOT_SH="0996019045d1b0fcf8bfea6fd052d2ee"
+MD5_APPUPGRADE_SH="ae76a87c133424cdf4a07cc936201c01"
+MD5_RECOVERY_GUARD_SH="d20fde66c8bee47fab66a5ebf0557cae"
+# Explicit migration allowlist: the single verified legacy independent guard
+# shipped in the fork's v27.1.x line. Any other active guard still aborts strictly.
+MD5_RECOVERY_GUARD_LEGACY="760e26c420809f44e43de2681824e946"
 
-if ! mkdir /tmp/dh_gcs_v1_install.lock 2>/dev/null; then
-    echo "Another install_gcs_v1 instance is already running; exiting."
-    exit 0
+LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "Another install_gcs_v1 instance is already running; no staging receipt."
+    exit 2
 fi
-
+# Lock acquired: release it on EVERY exit path from here on (never touch a lock owned by another instance)
+SD_RESTORE_RO=0
 OUTBASE="$1"
 [ -z "$OUTBASE" ] && OUTBASE="/navi"
 
-mount -n -o remount,rw "$OUTBASE" 2>/dev/null || mount -o remount,rw "$OUTBASE" 2>/dev/null || true
+# SD mount ownership: never remount an already-writable or unknown path.
+# Match the exact mountpoint, not a similarly named device or parent FS.
+sd_mount_mode() {
+    SD_MOUNT_PATH="$OUTBASE" awk '
+        {
+            mp=$2
+            gsub(/\\040/, " ", mp)
+            if (mp != ENVIRON["SD_MOUNT_PATH"]) next
+            found++
+            n=split($4, opts, ",")
+            for (i=1; i<=n; i++) {
+                if (opts[i]=="ro" || opts[i]=="rw") {
+                    if (mode!="") bad=1
+                    mode=opts[i]
+                }
+            }
+        }
+        END {
+            if (found==1 && !bad && (mode=="ro" || mode=="rw")) print mode
+            else exit 1
+        }
+    ' /proc/mounts
+}
+
+sd_remount() {
+    ( mount -n -o "remount,$1" "$OUTBASE" 2>/dev/null ||
+      mount -o "remount,$1" "$OUTBASE" 2>/dev/null ) &&
+        [ "$(sd_mount_mode)" = "$1" ]
+}
+
+sd_restore_ro() {
+    [ "$SD_RESTORE_RO" = 1 ] || return 0
+    sd_sync_ok=0
+    sync || sd_sync_ok=1
+    sd_current_mode=$(sd_mount_mode) || {
+        echo "WARNING: SD mountpoint no longer verified: $OUTBASE" >&2
+        return 1
+    }
+    if [ "$sd_current_mode" = rw ]; then
+        sd_remount ro || {
+            echo "WARNING: SD read-only remount not verified: $OUTBASE" >&2
+            return 1
+        }
+    fi
+    [ "$sd_sync_ok" = 0 ] || return 1
+    SD_RESTORE_RO=0
+}
+
+install_cleanup() {
+    install_rc=$?
+    sd_restore_ro || install_rc=1
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    trap - 0
+    exit "$install_rc"
+}
+trap install_cleanup 0
+# AppUpgrade already owns any SD remount. A direct bench/QEMU invocation
+# may use a writable ordinary directory: do not remount an unknown parent.
+SD_INITIAL_MODE=$(sd_mount_mode) || SD_INITIAL_MODE=unknown
+if [ "$SD_INITIAL_MODE" = ro ]; then
+    SD_RESTORE_RO=1
+    sd_remount rw || { echo "FATAL: cannot make SD writable: $OUTBASE" >&2; exit 1; }
+fi
 
 LOGDIR="$OUTBASE/proj_logs"
 mkdir -p "$LOGDIR" 2>/dev/null || true
@@ -44,26 +118,65 @@ log "Time: $(date)"
 log "PID: $$ OUTBASE: $OUTBASE"
 log "=========================================="
 
-# Step 0: Check /usr_data free space (need at least 1200 MB effective; account for reclaimable overlay on cold reinstall)
-ALREADY_MOUNTED=0
-if grep -q " /app " /proc/mounts 2>/dev/null; then
-    ALREADY_MOUNTED=1
-fi
-AVAIL_KB=$(df -k /usr_data 2>/dev/null | awk 'NR==2 {print $4}')
-RECLAIM_KB=0
-if [ "$ALREADY_MOUNTED" -eq 0 ]; then
-    RECLAIM_KB=$(du -sk /usr_data/dh_gcs_v1 /usr_data/dh_gcs_v1_new /usr_data/dh_gcs_v1_old 2>/dev/null | awk '{s+=$1} END {print s+0}')
-fi
-EFF_AVAIL_KB=$(( ${AVAIL_KB:-0} + ${RECLAIM_KB:-0} ))
-log "Step 0: /usr_data available=${AVAIL_KB:-unknown} KB reclaimable=${RECLAIM_KB:-0} KB effective=${EFF_AVAIL_KB} KB (mounted=$ALREADY_MOUNTED)"
-if [ -n "$AVAIL_KB" ] && [ "$EFF_AVAIL_KB" -lt 1200000 ] 2>/dev/null; then
-    log "FATAL: Insufficient space on /usr_data (<1.2GB effective). Aborting with ZERO changes."
-    sync
+# Step 0: Never reclaim the active generation to make room for a candidate.
+OV="/usr_data/dh_gcs_v1"
+REC="/usr_data/dh_gcs_recovery"
+if grep -Eq '(/rw_data/(aahu|dhcp|imirror)/|>>> aahu|>>> dhcp)' /home/meego/myip.sh 2>/dev/null; then
+    log "FATAL: another projection patch is installed; restore stock first"
     exit 1
 fi
+TARGET="${OV}_new"
+if grep -q " /app " /proc/mounts 2>/dev/null; then
+    # Distinct from a generic failure: nothing was staged, and AppUpgrade
+    # keeps AppUpgrade/INSTALL_GCS_V1 armed for the stock-boot retry.
+    log "NEEDS_STOCK_REBOOT=1"
+    log "NEEDS_STOCK_REBOOT: /app already mounted; reboot to stock once, then tap Update again"
+    sync 2>/dev/null || true
+    exit 10
+fi
+[ ! -L "$OV" ] && [ ! -L "$REC" ] && [ ! -L "$TARGET" ] &&
+    [ ! -L "${OV}_old" ] || { log "FATAL: unexpected symlink"; exit 1; }
+[ ! -e "$REC/pending" ] && [ ! -e "$TARGET/.ready_v1" ] ||
+    { log "FATAL: an update is pending; resolve it before installing"; exit 1; }
+[ ! -e "${OV}_failed" ] && [ ! -e "${OV}_failed_stage" ] ||
+    { log "FATAL: failed generation retained; review/clean it before another install"; exit 1; }
+awk -v data="/usr_data" '$2 == data { found=1 } END { exit !found }' /proc/mounts ||
+    { log "FATAL: /usr_data not mounted; refusing to stage on root"; exit 1; }
+AVAIL_KB=$(df -k /usr_data 2>/dev/null | awk 'NR==2 {print $4}')
+case "$AVAIL_KB" in ''|*[!0-9]*) log "FATAL: could not verify free space"; exit 1 ;; esac
+RECLAIM_KB=0
+# Explicit new installation may reclaim the *older* rollback generation only
+# after the active generation was acknowledged and still matches its manifest.
+if [ -d "${OV}_old" ]; then
+    pin=$(awk 'NF==2 {print $2}' "$OV/.ready_v1" 2>/dev/null)
+    if [ -n "$pin" ] && [ "$(md5sum "$OV/.recovery.md5" 2>/dev/null | awk '{print $1}')" = "$pin" ] &&
+        [ "$(cat "$OV/.boot_fail_count" 2>/dev/null)" = 0 ] &&
+        [ -s "$OV/.healthy_v1" ] && [ "$(cat "$OV/.healthy_v1")" = "$(cat "$OV/.ready_v1" 2>/dev/null)" ] &&
+        (cd "$OV" && md5sum -c .recovery.md5 >/dev/null 2>&1); then
+        RECLAIM_KB=$(du -sk "${OV}_old" 2>/dev/null | awk '{print $1}')
+        case "$RECLAIM_KB" in ''|*[!0-9]*) exit 1 ;; esac
+    else
+        log "FATAL: cannot reclaim rollback generation before healthy confirmation"; exit 1
+    fi
+fi
+EFF_AVAIL_KB=$((AVAIL_KB + RECLAIM_KB))
+log "Step 0: free=$AVAIL_KB KB older-backup reclaimable=$RECLAIM_KB KB"
+[ "$EFF_AVAIL_KB" -ge 1200000 ] ||
+    { log "FATAL: insufficient free space for a staged update; active generation retained"; exit 1; }
 
-# Step 1: Strict MD5 Integrity Check of ALL 20 payload files BEFORE modifying anything
-log "Step 1: Verifying MD5 integrity of all 20 v1.1 payload files on $OUTBASE..."
+# Progress is best-effort, scoped to this entry's existing lock. Write to
+# a private temporary file and publish by rename (no partial reads).
+progress_write() {
+    [ "$DH_GCS_PROGRESS_DIR" = /tmp/dh_proj_entry.lock ] || return 0
+    ( umask 077; printf '%s\n' "$1" > "$DH_GCS_PROGRESS_DIR/progress.$$" &&
+      [ ! -d /tmp/dh_gcs_progress ] &&
+      mv -f "$DH_GCS_PROGRESS_DIR/progress.$$" /tmp/dh_gcs_progress ) 2>/dev/null ||
+        rm -f "$DH_GCS_PROGRESS_DIR/progress.$$" 2>/dev/null || true
+}
+
+# Step 1: Strict MD5 Integrity Check of ALL 23 payload files BEFORE modifying anything
+progress_write '10|1/4 File check|Verifying 23 payload files...|run' || true
+log "Step 1: Verifying MD5 integrity of all 23 v1.1 payload files on $OUTBASE..."
 verify_md5() {
     f="$1"
     want="$2"
@@ -100,74 +213,47 @@ verify_md5 "$OUTBASE/librpmclient_v18.so" "dcfb9eff6aebd645076c22f3f6664609" || 
 verify_md5 "$OUTBASE/asound_v27.conf" "ce18a5e061447588917aeaf47051ee42" || FAIL=1
 verify_md5 "$OUTBASE/libaa_hud_bridge.so" "$MD5_AA_HUD_BRIDGE_SO" || FAIL=1
 verify_md5 "$OUTBASE/libnavi_tbt_guard.so" "$MD5_NAVI_TBT_GUARD_SO" || FAIL=1
+verify_md5 "$OUTBASE/boot_hook_v1.sh" "$MD5_BOOT_HOOK_SH" || FAIL=1
+verify_md5 "$OUTBASE/post_boot_v1.sh" "$MD5_POST_BOOT_SH" || FAIL=1
+verify_md5 "$OUTBASE/recovery_guard_v1.sh" "$MD5_RECOVERY_GUARD_SH" || FAIL=1
 
 if [ "$FAIL" -ne 0 ]; then
     log "FATAL: Payload verification FAILED! Aborting with ZERO system changes."
     sync
     exit 1
 fi
-log "Step 1: ALL 20 payload files passed MD5 verification!"
+log "Step 1: ALL 23 payload files passed MD5 verification!"
 
-# Step 2: Determine staging target (isolated /usr_data/dh_gcs_v1, or _new for atomic swap if v1.0 already mounted)
-OV="/usr_data/dh_gcs_v1"
-ALREADY_MOUNTED=0
-if grep -q " /app " /proc/mounts 2>/dev/null; then
-    ALREADY_MOUNTED=1
-fi
-
-if [ "$ALREADY_MOUNTED" -eq 1 ]; then
-    if [ -d "$OV/app" ]; then
-        TARGET="${OV}_new"
-        log "Step 2: Existing v1.x overlay is active; staging into $TARGET for atomic next-boot swap..."
-        rm -rf "$TARGET"
-        mkdir -p "$TARGET"
-        cp -a "$OV/app" "$TARGET/app" 2>&1
-        mkdir -p "$TARGET/g80_src" "$TARGET/qt4_imports" "$TARGET/extra_libs" "$TARGET/usr_sbin"
-        [ -d "$OV/qt4_imports" ] && cp -a "$OV/qt4_imports/." "$TARGET/qt4_imports/" 2>&1
-        [ -d "$OV/g80_src" ] && cp -a "$OV/g80_src/." "$TARGET/g80_src/" 2>&1
-        [ -d "$OV/extra_libs" ] && cp -a "$OV/extra_libs/." "$TARGET/extra_libs/" 2>&1
-        [ -f "$OV/aa_vol.conf" ] && cp -pf "$OV/aa_vol.conf" "$TARGET/aa_vol.conf" 2>/dev/null || true
-        [ -f "$OV/aa_dpi.conf" ] && cp -pf "$OV/aa_dpi.conf" "$TARGET/aa_dpi.conf" 2>/dev/null || true
-    else
-        log "FATAL: /app is currently bind-mounted from a live test session (not $OV)."
-        log "Please power-cycle (cut B+ or reset) to stock DH first, then press Update to install v1.0.1."
-        sync
-        exit 1
-    fi
-else
-    TARGET="$OV"
-    log "Step 2: Clean cold staging into $TARGET (stock /app untouched)..."
-    rm -rf "$TARGET" "${OV}_new" "${OV}_old"
-    mkdir -p "$TARGET/app" "$TARGET/g80_src" "$TARGET/qt4_imports" "$TARGET/extra_libs" "$TARGET/usr_sbin"
-
-    log "  2a: Copying pristine stock DH /app -> $TARGET/app ..."
-    cp -a /app/. "$TARGET/app/" 2>&1 || { log "FATAL: cp /app failed"; sync; exit 1; }
-
-    log "  2b: Extracting g80_overlay.tar -> $TARGET/g80_src ..."
-    tar -xmf "$OUTBASE/g80_overlay.tar" -C "$TARGET/g80_src" 2>&1 | head -n 20
-
-    log "  2c: Merging G80 Projection apps, libs & resources (keeping stock DH UcsDaemon & micommanager)..."
-    cp -af "$TARGET/g80_src/app/." "$TARGET/app/" 2>&1
-    cp -af "$TARGET/g80_src/extra_libs/." "$TARGET/extra_libs/" 2>&1
-    cp -af "$TARGET/g80_src/extra_libs/." "$TARGET/app/lib/" 2>&1
-
-    if [ -d /usr/lib/qt4/imports ]; then
-        cp -a /usr/lib/qt4/imports/. "$TARGET/qt4_imports/" 2>&1
-    fi
-    cp -af "$TARGET/g80_src/qml_imports/." "$TARGET/qt4_imports/" 2>&1
-
-    log "  2d: Extracting g80_patch_v3.tar -> $TARGET/app ..."
-    mkdir -p "$TARGET/g80_v3"
-    tar -xmf "$OUTBASE/g80_patch_v3.tar" -C "$TARGET/g80_v3" 2>&1 | head -n 20
-    cp -af "$TARGET/g80_v3/app/." "$TARGET/app/" 2>&1
-    rm -rf "$TARGET/g80_v3"
-fi
+progress_write '35|2/4 Copying|Installing G80 overlay & libs...|run' || true
+# Step 2: The current generation is never deleted or modified here.
+retire_old() {
+    rm -rf "${OV}_old" && sync || { log "FATAL: old backup cleanup failed"; exit 1; }
+}
+# Keep the rollback copy through staging whenever it fits alongside the candidate.
+if [ "$AVAIL_KB" -lt 1200000 ] && [ -d "${OV}_old" ]; then retire_old; fi
+rm -rf "$TARGET" && mkdir -p "$TARGET/app" "$TARGET/g80_src" "$TARGET/qt4_imports" "$TARGET/extra_libs" "$TARGET/usr_sbin" ||
+    { log "FATAL: cannot create staging directory"; exit 1; }
+stage_or_fail() { "$@" || { log "FATAL: staging command failed: $1"; exit 1; }; }
+stage_or_fail cp -a /app/. "$TARGET/app/"
+stage_or_fail tar -xmf "$OUTBASE/g80_overlay.tar" -C "$TARGET/g80_src"
+stage_or_fail cp -af "$TARGET/g80_src/app/." "$TARGET/app/"
+stage_or_fail cp -af "$TARGET/g80_src/extra_libs/." "$TARGET/extra_libs/"
+stage_or_fail cp -af "$TARGET/g80_src/extra_libs/." "$TARGET/app/lib/"
+if [ -d /usr/lib/qt4/imports ]; then stage_or_fail cp -a /usr/lib/qt4/imports/. "$TARGET/qt4_imports/"; fi
+stage_or_fail cp -af "$TARGET/g80_src/qml_imports/." "$TARGET/qt4_imports/"
+stage_or_fail mkdir -p "$TARGET/g80_v3"
+stage_or_fail tar -xmf "$OUTBASE/g80_patch_v3.tar" -C "$TARGET/g80_v3"
+stage_or_fail cp -af "$TARGET/g80_v3/app/." "$TARGET/app/"
+rm -rf "$TARGET/g80_v3"
+for cfg in aa_vol.conf aa_dpi.conf; do
+    if [ -f "$OV/$cfg" ]; then stage_or_fail cp -pf "$OV/$cfg" "$TARGET/$cfg"; fi
+done
 
 # Step 2e: Install G80 2018 E-Manual
 log "  2e: Installing G80 2018 E-Manual..."
 mkdir -p "$TARGET/g80_manual"
-tar -xmf "$OUTBASE/g80_manual_v16.tar" -C "$TARGET/g80_manual" 2>&1 | head -n 20
-cp -af "$TARGET/g80_manual/app/." "$TARGET/app/" 2>&1
+stage_or_fail tar -xmf "$OUTBASE/g80_manual_v16.tar" -C "$TARGET/g80_manual"
+stage_or_fail cp -af "$TARGET/g80_manual/app/." "$TARGET/app/"
 ln -sf E_Manual_KR_KO_DH18MY.pdf "$TARGET/app/share/AppUserManual/E_Manual_KR_KO.pdf"
 chmod 755 "$TARGET/app/bin/AppUserManual" 2>/dev/null || true
 chmod -R a+rX "$TARGET/app/share/AppUserManual" 2>/dev/null || true
@@ -302,6 +388,7 @@ rm -f "$TARGET/.ldcache_v1_ok" "$TARGET/ld.so.cache"
 rm -rf "$TARGET/g80_src/app/share" "$TARGET/g80_src/app/bin" "$TARGET/g80_src/qml_imports" "$TARGET/g80_src/extra_libs" 2>/dev/null || true
 
 # Step 3: Post-stage MD5 verification inside $TARGET
+progress_write '70|3/4 Verifying|Checking staged binaries...|run' || true
 log "Step 3: Verifying staged files inside $TARGET..."
 PFAIL=0
 verify_md5 "$TARGET/app/bin/UIStateManagerDaemon"      "6c49c3291ef54c2b90faf5bda43fee4c" || PFAIL=1
@@ -331,6 +418,7 @@ fi
 log "Step 3: All staged binaries & configs verified!"
 
 # Step 4: Install boot_hook.sh & post_boot.sh and syntax-check with /bin/dash -n
+progress_write '90|4/4 Finishing|Updating startup guard & sync...|run' || true
 log "Step 4: Installing boot_hook.sh & post_boot.sh..."
 if [ ! -f "$OUTBASE/boot_hook_v1.sh" ] || [ ! -f "$OUTBASE/post_boot_v1.sh" ]; then
     log "FATAL: Missing boot_hook_v1.sh or post_boot_v1.sh on $OUTBASE! Aborting."
@@ -342,6 +430,14 @@ cp -f "$OUTBASE/boot_hook_v1.sh" "$TARGET/boot_hook.sh"
 cp -f "$OUTBASE/post_boot_v1.sh" "$TARGET/post_boot.sh"
 chmod 755 "$TARGET/boot_hook.sh" "$TARGET/post_boot.sh"
 
+if ! verify_md5 "$TARGET/boot_hook.sh" "$MD5_BOOT_HOOK_SH" || \
+   ! verify_md5 "$TARGET/post_boot.sh" "$MD5_POST_BOOT_SH"; then
+    log "FATAL: Staged boot_hook.sh / post_boot.sh MD5 mismatch! Aborting."
+    rm -rf "$TARGET"
+    sync
+    exit 1
+fi
+
 if ! /bin/dash -n "$TARGET/boot_hook.sh" 2>&1 || \
    ! /bin/dash -n "$TARGET/post_boot.sh" 2>&1 || \
    ! /bin/dash -n "$TARGET/app/bin/AppProjection" 2>&1 || \
@@ -352,111 +448,263 @@ if ! /bin/dash -n "$TARGET/boot_hook.sh" 2>&1 || \
     exit 1
 fi
 
-echo "0" > "$TARGET/.boot_fail_count"
-echo "v1.2.3_v50_$(date +%Y%m%d_%H%M%S)" > "$TARGET/.ready_v1"
-sync
-log "Step 4: boot_hook.sh, post_boot.sh & wrappers syntax-checked and ready!"
+# Build manifest over the staged immutable critical binaries and scripts.
+# Do not trust a prior generation's manifest or mutable app settings.
+stage_or_fail sh -c 'cd "$1" && md5sum boot_hook.sh post_boot.sh app/bin/UIStateManagerDaemon app/bin/.real/AppProjection app/bin/AppProjection app/bin/AppNavi navi_real/AppNavi app/lib/libaa_hud_bridge.so app/lib/libnavi_tbt_guard.so usr_sbin/dhavn_wm app/bin/AppSettings app/bin/AppHomeMenu app/bin/AppBtPhone app/bin/AppStandBy extra_libs/libqmlstatusbarplugin.so app/lib/liblinux-head-unit.so app/lib/libAAPMediaFramework.so app/lib/libiPodController.so.1.0.0 app/lib/librpmclient.so.1.0.0 g80_src/etc/asound.conf ld.so.conf.ov > .recovery.md5 && md5sum -c .recovery.md5 >/dev/null' sh "$TARGET"
+printf '%s\n' 0 > "$TARGET/.boot_fail_count" && sync || exit 1
 
-# Step 5: Safely install 1-line hook into /etc/rc.d/rc.sysinit (backup + dash -n + atomic mv + immediate ro)
-log "Step 5: Installing 1-line persistent boot hook into /etc/rc.d/rc.sysinit..."
+# Step 5: Provision a stable independent recovery script before changing RC.
+# Ordinary updates are not allowed to replace it. A new guard needs its
+# own explicitly reviewed migration, never an in-place silent overwrite.
 RC="/etc/rc.d/rc.sysinit"
-RC_ORIG="/etc/rc.d/rc.sysinit.dh_orig"
-HOOK_LINE='[ -x /usr_data/dh_gcs_v1/boot_hook.sh ] && /usr_data/dh_gcs_v1/boot_hook.sh'
-
-if grep -Fq "/usr_data/dh_gcs_v1/boot_hook.sh" "$RC" 2>/dev/null; then
-    log "  Hook line already present in $RC (no rootfs write needed)."
-else
-    if [ ! -s "$RC" ]; then
-        log "FATAL: $RC missing or empty! Aborting."
-        sync
-        exit 1
-    fi
-
-    cp -f "$RC" /tmp/rc.sysinit.new
-    printf '
-# DH->G80 2018 GCS Release v1.0 Hook (Zero-Brick, Reversible)
-%s
-' "$HOOK_LINE" >> /tmp/rc.sysinit.new
-
-    if ! /bin/dash -n /tmp/rc.sysinit.new 2>&1; then
-        log "FATAL: /bin/dash -n FAILED on candidate rc.sysinit! Aborting with ZERO rootfs writes."
-        rm -f /tmp/rc.sysinit.new
-        sync
-        exit 1
-    fi
-
-    ORIG_MD5=$(md5sum "$RC" | awk '{print $1}')
-    mount -n -o remount,rw / 2>/dev/null || mount -o remount,rw / 2>/dev/null || {
-        log "FATAL: Could not remount / read-write! Aborting."
-        rm -f /tmp/rc.sysinit.new
-        sync
-        exit 1
-    }
-
-    if [ ! -f "$RC_ORIG" ]; then
-        cp -pf "$RC" "$RC_ORIG"
-        BAK_MD5=$(md5sum "$RC_ORIG" | awk '{print $1}')
-        if [ "$BAK_MD5" != "$ORIG_MD5" ]; then
-            log "FATAL: Backup $RC_ORIG MD5 mismatch! Remounting ro and aborting."
-            rm -f "$RC_ORIG" /tmp/rc.sysinit.new
-            sync
-            mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true
+RC_ORIG="$RC.dh_orig"
+OLD_LINE='[ -x /usr_data/dh_gcs_v1/boot_hook.sh ] && /usr_data/dh_gcs_v1/boot_hook.sh'
+HOOK_LINE='[ ! -x /usr_data/dh_gcs_recovery/boot_recovery.sh ] || /usr_data/dh_gcs_recovery/boot_recovery.sh || true'
+GUARD="$REC/boot_recovery.sh"
+[ -s "$RC" ] && /bin/dash -n "$RC" || { log "FATAL: invalid factory startup file"; exit 1; }
+mkdir -p "$REC" && chmod 700 "$REC" || exit 1
+md5_is() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+        [ "$(md5sum "$1" 2>/dev/null | awk '{print $1}')" = "$2" ]
+}
+if [ -e "$GUARD" ] || [ -L "$GUARD" ]; then
+    [ -x "$GUARD" ] && [ ! -L "$GUARD" ] ||
+        { log "FATAL: recovery guard is not an executable regular file"; exit 1; }
+    if md5_is "$GUARD" "$MD5_RECOVERY_GUARD_SH"; then
+        log "Recovery guard already current"
+    elif md5_is "$GUARD" "$MD5_RECOVERY_GUARD_LEGACY"; then
+        # Explicit reviewed migration from the verified legacy guard. A temp
+        # copy is hash- and syntax-checked and synced before the atomic rename.
+        # rc.sysinit and its factory backup are not changed here.
+        [ ! -e "$GUARD.tmp" ] && [ ! -L "$GUARD.tmp" ] && [ ! -d "$GUARD.tmp" ] ||
+            { log "FATAL: recovery guard temp path occupied"; exit 1; }
+        stage_or_fail cp -f "$OUTBASE/recovery_guard_v1.sh" "$GUARD.tmp"
+        stage_or_fail chmod 755 "$GUARD.tmp"
+        if verify_md5 "$GUARD.tmp" "$MD5_RECOVERY_GUARD_SH" && /bin/dash -n "$GUARD.tmp" &&
+            sync && mv -f "$GUARD.tmp" "$GUARD" && sync &&
+            md5_is "$GUARD" "$MD5_RECOVERY_GUARD_SH"; then
+            log "Recovery guard migrated from verified legacy hash to one-shot capable guard"
+        else
+            rm -f "$GUARD.tmp" 2>/dev/null
+            log "FATAL: recovery guard migration not verified; legacy guard retained"
             exit 1
         fi
-        log "  Saved pristine factory backup: $RC_ORIG (md5=$BAK_MD5)"
-    fi
-
-    cp -f /tmp/rc.sysinit.new "${RC}.tmp"
-    chmod 755 "${RC}.tmp"
-    if /bin/dash -n "${RC}.tmp" 2>/dev/null; then
-        mv "${RC}.tmp" "$RC"
-        log "  Atomically installed 1-line hook into $RC!"
     else
-        log "FATAL: Final dash -n check failed! Leaving original $RC untouched."
-        rm -f "${RC}.tmp"
-        sync
-        mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true
+        log "FATAL: recovery guard differs; dedicated migration required"
         exit 1
     fi
-    rm -f /tmp/rc.sysinit.new
-
-    sync
-    mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true
-    log "  Root filesystem remounted read-only:"
-    grep " / " /proc/mounts >> "$REPORT" 2>&1 || true
+else
+    [ ! -e "$GUARD.tmp" ] && [ ! -L "$GUARD.tmp" ] && [ ! -d "$GUARD.tmp" ] ||
+        { log "FATAL: recovery guard temp path occupied"; exit 1; }
+    stage_or_fail cp -f "$OUTBASE/recovery_guard_v1.sh" "$GUARD.tmp"
+    stage_or_fail chmod 755 "$GUARD.tmp"
+    verify_md5 "$GUARD.tmp" "$MD5_RECOVERY_GUARD_SH" && /bin/dash -n "$GUARD.tmp" &&
+        sync && mv -f "$GUARD.tmp" "$GUARD" && sync || exit 1
 fi
-
-# NOTE: INSTALL_GCS_V1 marker is intentionally KEPT intact so this SD card can install on multiple units (bench + real car)!
-log "  Reusable installer mode: INSTALL_GCS_V1 kept intact for multi-unit installs."
-
-# Auto-clear any DISABLE_GCS marker so post-install reboot boots directly into permanent v1.1!
-for df in "$OUTBASE/DISABLE_GCS" "$OUTBASE/DISABLE_GCS.txt" "$OUTBASE/DISABLE_GCS.TXT" "$OUTBASE/disable_gcs" "$OUTBASE/disable_gcs.txt"; do
-    if [ -e "$df" ]; then
-        mv "$df" "${df}.done" 2>/dev/null || rm -f "$df" 2>/dev/null || true
-        log "  Cleared $df so next reboot boots directly into permanent v1.1!"
+# A foreign patch in rc.sysinit must be removed first; only exact known
+# legacy line can be replaced. Never append a second competing hook.
+awk -v old="$OLD_LINE" -v new="$HOOK_LINE" '
+    $0 == old || $0 == new { known++; next }
+    /dh_gcs_v1|dh_gcs_recovery|dh_proj_overlay|\/rw_data\/(aahu|dhcp|imirror)/ { foreign=1 }
+    END { if (foreign || known > 1) exit 1 }
+' "$RC" || { log "FATAL: competing or duplicate startup hook"; exit 1; }
+if grep -Fqx "$HOOK_LINE" "$RC"; then
+    [ -s "$RC_ORIG" ] && [ -s "$REC/rc.sysinit.orig.md5" ] &&
+        verify_md5 "$RC_ORIG" "$(cat "$REC/rc.sysinit.orig.md5")" ||
+        { log "FATAL: missing/invalid factory backup"; exit 1; }
+else
+    if grep -Fqx "$OLD_LINE" "$RC"; then
+        [ -s "$RC_ORIG" ] && /bin/dash -n "$RC_ORIG" &&
+            ! grep -Eq 'dh_gcs_v1|dh_gcs_recovery|dh_proj_overlay' "$RC_ORIG" ||
+            { log "FATAL: unverified legacy factory backup"; exit 1; }
+        awk -v old="$OLD_LINE" -v new="$HOOK_LINE" '
+          $0 == old { print new; n++; next } { print }
+          END { if (n != 1) exit 1 }
+        ' "$RC" > /tmp/rc.sysinit.recovery || exit 1
+    else
+        [ ! -e "$RC_ORIG" ] || { log "FATAL: unexpected old backup; preserve it for review"; exit 1; }
+        cp -f "$RC" /tmp/rc.sysinit.recovery &&
+            printf '\n# DH GCS recovery dispatcher\n%s\n' "$HOOK_LINE" >> /tmp/rc.sysinit.recovery || exit 1
     fi
-done
-
-log "=========================================="
-log "SUCCESS! DH -> G80 2018 GCS Release v1.2.3 INSTALLED!"
-log "Gracefully stopping AppNavi and rebooting into G80 2018 GCS..."
-log "=========================================="
-sync
-
-NAVI_PID=$(pidof AppNavi 2>/dev/null || pidof APPNAVI 2>/dev/null)
-if [ -n "$NAVI_PID" ]; then
-    kill -TERM $NAVI_PID 2>/dev/null || true
-    w=0
-    while [ "$w" -lt 10 ]; do
-        if ! pidof AppNavi >/dev/null 2>&1 && ! pidof APPNAVI >/dev/null 2>&1; then
-            break
-        fi
-        sleep 1
-        w=$((w + 1))
-    done
+    /bin/dash -n /tmp/rc.sysinit.recovery || exit 1
+    mount -n -o remount,rw / 2>/dev/null || mount -o remount,rw / 2>/dev/null || exit 1
+    rc_ok=0
+    if [ ! -e "$RC_ORIG" ]; then
+        cp -pf "$RC" "$RC_ORIG.tmp" && cmp -s "$RC" "$RC_ORIG.tmp" &&
+            sync && mv -f "$RC_ORIG.tmp" "$RC_ORIG" && sync || {
+            mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true
+            exit 1
+        }
+    fi
+    orig_md5=$(md5sum "$RC_ORIG" | awk '{print $1}')
+    if [ -n "$orig_md5" ] && /bin/dash -n "$RC_ORIG" &&
+        printf '%s\n' "$orig_md5" > "$REC/rc.sysinit.orig.md5.tmp" && sync &&
+        mv -f "$REC/rc.sysinit.orig.md5.tmp" "$REC/rc.sysinit.orig.md5" && sync &&
+        cp -f /tmp/rc.sysinit.recovery "$RC.tmp" && chmod 755 "$RC.tmp" &&
+        cmp -s /tmp/rc.sysinit.recovery "$RC.tmp" && /bin/dash -n "$RC.tmp" && sync &&
+        mv -f "$RC.tmp" "$RC" && sync && cmp -s /tmp/rc.sysinit.recovery "$RC"; then
+        rc_ok=1
+    fi
+    mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || rc_ok=0
+    rm -f /tmp/rc.sysinit.recovery
+    [ "$rc_ok" = 1 ] || { log "FATAL: startup guard installation not verified; candidate not armed"; exit 1; }
 fi
 
-sync
-sleep 2
-/sbin/reboot 2>/dev/null || reboot 2>/dev/null || true
+# Arm candidate only after backup, guard and root hook are verified.
+if [ "$RECLAIM_KB" -gt 0 ] && [ -d "${OV}_old" ]; then retire_old; fi
+manifest_md5=$(md5sum "$TARGET/.recovery.md5" | awk '{print $1}')
+[ -n "$manifest_md5" ] && printf '%s %s\n' "v1.2.3_recovery_$(date +%Y%m%d_%H%M%S)_$$" "$manifest_md5" > "$TARGET/.ready_v1.tmp" &&
+    sync && mv -f "$TARGET/.ready_v1.tmp" "$TARGET/.ready_v1" && sync ||
+    { log "FATAL: could not arm candidate"; exit 1; }
+
+# Capture the exact package's allowlisted artifacts after successful staging.
+# The expected hashes below are the same 23 checks already verified at Step 1.
+# Optional triggers are recorded only when their exact packaged bytes match.
+# The independent guard uses this internal (not SD-supplied) record on uninstall.
+capture_sd_artifacts() {
+    SD_APPUPGRADE_MD5=
+    [ -f "$OUTBASE/AppUpgrade" ] && [ ! -L "$OUTBASE/AppUpgrade" ] &&
+        [ "$(md5sum < "$OUTBASE/AppUpgrade" | awk '{print $1}')" = "$MD5_APPUPGRADE_SH" ] &&
+        SD_APPUPGRADE_MD5=$MD5_APPUPGRADE_SH
+    # A dedicated update card cannot replace the last verified map-card
+    # manifest. KEEP_INSTALLER also preserves the prior cleanup record.
+    if [ -e "$OUTBASE/KEEP_INSTALLER" ] || [ -L "$OUTBASE/KEEP_INSTALLER" ]; then
+        return 0
+    fi
+    if ! { [ -d "$OUTBASE/MAP" ] && [ ! -L "$OUTBASE/MAP" ]; } &&
+       ! { [ -d "$OUTBASE/DATA" ] && [ ! -L "$OUTBASE/DATA" ]; }; then
+        return 0
+    fi
+    sd_manifest="$REC/sd_artifacts.v1"
+    [ ! -L "$sd_manifest" ] && [ ! -d "$sd_manifest" ] &&
+        [ ! -e "$sd_manifest.tmp" ] && [ ! -L "$sd_manifest.tmp" ] || return 1
+    (
+        umask 077
+        set -C
+        {
+            cat <<EOF_SD_ARTIFACTS || exit 1
+$MD5_G80_OVERLAY_TAR g80_overlay.tar
+$MD5_G80_PATCH_V3_TAR g80_patch_v3.tar
+$MD5_G80_MANUAL_TAR g80_manual_v16.tar
+a2d1f949c34a4f6dda7fd38ad277fcc5 g80_18_upgrade.xml
+6c49c3291ef54c2b90faf5bda43fee4c UIStateManagerDaemon_v30
+2a61bce14aac410c39f15613db618553 AppProjection_v28
+8ba762748e8555956bbe26e59bf5f062 APPNAVI_v25
+7d93af85176189736851bfcac8a7af7a dhavn_wm_v18
+78dd89d65b1bd67bc5bb28b70ecb48d3 AppSettings_v11
+7c0777dfa50725bdf30846574918b866 AppHomeMenu_v11
+76030e02be83b9a3dbc32c0fac62c6b2 AppBtPhone_v11
+843e3562b38ef187c4120ef57c6401c9 AppStandBy_v11
+9b985995dc368083332c05eae58efde0 libqmlstatusbarplugin_v13.so
+472f05d099cbf61c70d4513d596cbf49 liblinux-head-unit_v21.so
+39557e489e5bffa344d69e2378910364 libAAPMediaFramework_v21.so
+c0e1a1d757be549b776a83a2f260971b libiPodController_v6.so
+dcfb9eff6aebd645076c22f3f6664609 librpmclient_v18.so
+ce18a5e061447588917aeaf47051ee42 asound_v27.conf
+$MD5_AA_HUD_BRIDGE_SO libaa_hud_bridge.so
+$MD5_NAVI_TBT_GUARD_SO libnavi_tbt_guard.so
+$MD5_BOOT_HOOK_SH boot_hook_v1.sh
+$MD5_POST_BOOT_SH post_boot_v1.sh
+$MD5_RECOVERY_GUARD_SH recovery_guard_v1.sh
+EOF_SD_ARTIFACTS
+            if [ -n "$SD_APPUPGRADE_MD5" ]; then
+                printf '%s %s\n' "$SD_APPUPGRADE_MD5" AppUpgrade || exit 1
+            fi
+            if [ -f "$OUTBASE/install_gcs_v1.sh" ] && [ ! -L "$OUTBASE/install_gcs_v1.sh" ] &&
+                [ -f "$0" ] && cmp -s "$OUTBASE/install_gcs_v1.sh" "$0"; then
+                sd_install_md5=$(md5sum < "$0" | awk '{print $1}')
+                [ -n "$sd_install_md5" ] &&
+                    printf '%s %s\n' "$sd_install_md5" install_gcs_v1.sh || exit 1
+            fi
+            if [ -f "$OUTBASE/INSTALL_GCS_V1" ] && [ ! -L "$OUTBASE/INSTALL_GCS_V1" ]; then
+                sd_expected_marker=$(printf 'INSTALL_V1\n' | md5sum | awk '{print $1}')
+                sd_marker_hash=$(md5sum < "$OUTBASE/INSTALL_GCS_V1" | awk '{print $1}')
+                if [ "$sd_marker_hash" = "$sd_expected_marker" ] ||
+                   [ "$sd_marker_hash" = d41d8cd98f00b204e9800998ecf8427e ]; then
+                    printf '%s %s\n' "$sd_marker_hash" INSTALL_GCS_V1 || exit 1
+                fi
+            fi
+            # Optional package guide/DPI are preserved only if recognizable
+            # now and still byte-identical at uninstall. Leave logs and any
+            # modified/unrecognized user files alone.
+            if [ -f "$OUTBASE/HOW_TO_INSTALL.txt" ] && [ ! -L "$OUTBASE/HOW_TO_INSTALL.txt" ] &&
+                [ "$(wc -c < "$OUTBASE/HOW_TO_INSTALL.txt")" -le 65536 ]; then
+                case "$(head -n 1 "$OUTBASE/HOW_TO_INSTALL.txt")" in
+                    "Genesis DH (DIS 2.0) -> G80 2018 GCS + Android Auto ("*)
+                        sd_guide_md5=$(md5sum < "$OUTBASE/HOW_TO_INSTALL.txt" | awk '{print $1}')
+                        [ -n "$sd_guide_md5" ] && printf '%s %s\n' "$sd_guide_md5" HOW_TO_INSTALL.txt || exit 1 ;;
+                esac
+            fi
+            if [ -f "$OUTBASE/AA_DPI.txt" ] && [ ! -L "$OUTBASE/AA_DPI.txt" ] &&
+                [ "$(wc -c < "$OUTBASE/AA_DPI.txt")" -le 8 ]; then
+                sd_dpi=$(cat "$OUTBASE/AA_DPI.txt")
+                case "$sd_dpi" in
+                    1[0-9][0-9]|2[0-5][0-9]|260)
+                        sd_dpi_md5=$(md5sum < "$OUTBASE/AA_DPI.txt" | awk '{print $1}')
+                        [ -n "$sd_dpi_md5" ] && printf '%s %s\n' "$sd_dpi_md5" AA_DPI.txt || exit 1 ;;
+                esac
+            fi
+        } > "$sd_manifest.tmp"
+    ) && sync && mv -f "$sd_manifest.tmp" "$sd_manifest" && sync
+}
+
+# Staging happens on stock, so any one-shot stock marker still present (for
+# example one created on PC for a car whose old guard ignored it) is stale.
+retire_once_marker() {
+    ok=1
+    for f in "$OUTBASE/DISABLE_GCS_ONCE" "$OUTBASE/DISABLE_GCS_ONCE.txt" "$OUTBASE/DISABLE_GCS_ONCE.TXT" "$OUTBASE/disable_gcs_once" "$OUTBASE/disable_gcs_once.txt"; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        [ -f "$f" ] && [ ! -L "$f" ] || { ok=0; continue; }
+        n=0
+        d="$f.done.$$"
+        while [ -e "$d" ] || [ -L "$d" ]; do
+            n=$((n + 1))
+            [ "$n" -le 20 ] || { ok=0; d=; break; }
+            d="$f.done.$$.$n"
+        done
+        if [ -n "$d" ] && mv -f "$f" "$d" && sync; then
+            log "Retired stale one-shot marker: ${f##*/} -> ${d##*/}"
+        else
+            ok=0
+        fi
+    done
+    [ "$ok" = 1 ]
+}
+
+# AppUpgrade alone handles SD trigger retirement after waiting for this
+# installer's exit status and current-run staging receipt. Direct bench
+# staging leaves the SD triggers alone; KEEP_INSTALLER retains them too.
+
+# Manual stock request always takes precedence. A caller may remove the
+# DISABLE_GCS marker while parked after inspecting the staged update.
+log "DISABLE_GCS is intentionally not removed by this installer."
+
+log "=========================================="
+log "STAGED: DH -> G80 2018 GCS v1.2.3; trial pending on next eligible boot."
+log "Restart manually while parked, after checking staging result. No forced reboot."
+log "=========================================="
+sync || exit 1
+retire_once_marker || log "WARNING: stale DISABLE_GCS_ONCE marker could not be retired"
+capture_sd_artifacts || {
+    SD_APPUPGRADE_MD5=
+    log "WARNING: SD cleanup manifest not committed; preserving installer trigger"
+}
+sync || exit 1
+# Machine-readable receipt emitted only after the candidate has been armed
+# and the final sync succeeded. AppUpgrade's runner log is fresh for this run.
+[ -z "$SD_APPUPGRADE_MD5" ] || printf 'STAGING_APPUPGRADE_MD5=%s\n' "$SD_APPUPGRADE_MD5" || exit 1
+printf '%s\n' "STAGING_VERIFIED=1" || exit 1
+# Completion line: end timestamp plus elapsed seconds since START_TS, so the
+# real install duration can be read from install_v1_report.txt alone.
+END_DATE=$(date)
+END_TS=$(date +%s 2>/dev/null || echo 0)
+case "$START_TS" in ''|*[!0-9]*) START_TS=0 ;; esac
+case "$END_TS" in ''|*[!0-9]*) END_TS=0 ;; esac
+if [ "$START_TS" -gt 0 ] && [ "$END_TS" -ge "$START_TS" ]; then
+    ELAPSED=$((END_TS - START_TS))
+    log "End: ${END_DATE} (elapsed=${ELAPSED}s)"
+else
+    log "End: ${END_DATE} (elapsed=unknown)"
+fi
+sync || exit 1
 exit 0

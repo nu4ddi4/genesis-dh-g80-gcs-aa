@@ -30,6 +30,7 @@ KNOWN_PROJ_LOGS = [
 
 KNOWN_MARKERS = [
     "INSTALL_GCS_V1",
+    "DISABLE_GCS_ONCE",
     "DISABLE_GCS",
     "DISABLE_GCS.done",
     "UNINSTALL_GCS",
@@ -149,7 +150,7 @@ def check_sd_card(sd_dir: Path) -> tuple[bool, list[str]]:
 
     # 4. Patch markers status (informational)
     present_markers = []
-    for mk in ("INSTALL_GCS_V1", "AppUpgrade", "DISABLE_GCS", "DISABLE_GCS.txt", "GCS_DIAG", "GCS_DIAG.txt", "AA_DPI.txt"):
+    for mk in ("INSTALL_GCS_V1", "AppUpgrade", "DISABLE_GCS_ONCE", "DISABLE_GCS", "DISABLE_GCS.txt", "GCS_DIAG", "GCS_DIAG.txt", "AA_DPI.txt"):
         found = _find_case_insensitive_file(sd_dir, mk)
         if found is not None and found.name not in present_markers:
             present_markers.append(found.name)

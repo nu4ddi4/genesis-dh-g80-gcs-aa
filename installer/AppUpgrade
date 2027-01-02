@@ -1,16 +1,333 @@
 #!/bin/sh
-# Genesis DH DIS 2.0 Dual-Mode Entry (v1.1 Reusable Installer + Live Dev Runner)
+# Genesis DH DIS 2.0 Dual-Mode Entry (single-use installer by default + live dev runner)
 # - If INSTALL_GCS_V1 marker is present on SD/USB -> runs install_gcs_v1.sh
 # - Otherwise -> runs dh_proj_runner.sh (100% compatible with live dev branch!)
 
 PATH=/sbin:/usr/sbin:/bin:/usr/bin:/app/bin
 export PATH
 
+# Active recovery guard that understands the one-shot DISABLE_GCS_ONCE marker.
+# Keep in sync with installer/recovery_guard_v1.sh (install_gcs_v1.sh
+# MD5_RECOVERY_GUARD_SH is rendered from the same file).
+MD5_RECOVERY_GUARD_SH="d20fde66c8bee47fab66a5ebf0557cae"
+GUARD_ACTIVE="/usr_data/dh_gcs_recovery/boot_recovery.sh"
+
 if ! mkdir /tmp/dh_proj_entry.lock 2>/dev/null; then
     exit 0
 fi
 
+SD_RESTORE_RO=0
 OUTBASE=""
+DH_GCS_PROGRESS_DIR=""
+# Progress is best-effort, scoped to this entry's existing lock. Write to
+# a private temporary file and publish by rename (no partial reads).
+progress_write() {
+    [ "$DH_GCS_PROGRESS_DIR" = /tmp/dh_proj_entry.lock ] || return 0
+    ( umask 077; printf '%s\n' "$1" > "$DH_GCS_PROGRESS_DIR/progress.$$" &&
+      [ ! -d /tmp/dh_gcs_progress ] &&
+      mv -f "$DH_GCS_PROGRESS_DIR/progress.$$" /tmp/dh_gcs_progress ) 2>/dev/null ||
+        rm -f "$DH_GCS_PROGRESS_DIR/progress.$$" 2>/dev/null || true
+}
+
+start_progress_banner() {
+    [ -x /usr/bin/python ] || return 0
+    (
+        export DISPLAY="${DISPLAY:-:0}"
+        if [ -z "$XAUTHORITY" ] && [ -r /home/meego/.Xauthority ]; then
+            export XAUTHORITY=/home/meego/.Xauthority
+        fi
+        exec /usr/bin/python - /tmp/dh_gcs_progress "$$" <<'DH_PROGRESS_PY'
+# ASCII, Python 2.6/2.7 and 3 compatible; X11 is optional.
+import os
+import sys
+import time
+import ctypes as C
+from ctypes import c_void_p as P, c_ulong as U, c_uint as N, c_int as I, c_long as L, c_char_p as S
+
+STATUS = '/tmp/dh_gcs_progress'
+MAX_AGE = 6 * 60 * 60
+
+def parse_status(raw):
+    if len(raw) > 512:
+        return None
+    try:
+        parts = raw.decode('ascii').strip().split('|')
+        if len(parts) != 4:
+            return None
+        pct, title, detail, state = parts
+        if not pct.isdigit() or len(pct) > 3:
+            return None
+        pct = int(pct)
+        if not 0 <= pct <= 100 or state not in ('run', 'ok', 'fail', 'stock'):
+            return None
+        if state != 'run' and pct != 100:
+            return None
+        if not title or not detail or len(title) > 60 or len(detail) > 100:
+            return None
+        if any(ord(c) < 32 or ord(c) > 126 for c in title + detail):
+            return None
+        return pct, title, detail, state
+    except (ValueError, UnicodeError, AttributeError):
+        return None
+
+def read_status(path):
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read(513)
+            age = max(0, time.time() - os.fstat(f.fileno()).st_mtime)
+        if age > MAX_AGE:
+            return None
+        return parse_status(raw), age
+    except (IOError, OSError):
+        return None
+
+class SetAttrs(C.Structure):
+    _fields_ = [('bg_pix', U), ('bg_px', U), ('bd_pix', U), ('bd_px', U),
+                ('bit_g', I), ('win_g', I), ('bs', I), ('bp', U), ('bpx', U),
+                ('su', I), ('em', L), ('dnp', L), ('override_redirect', I),
+                ('cm', U), ('cur', U)]
+class Attrs(C.Structure):
+    _fields_ = [('x', I), ('y', I), ('w', I), ('h', I), ('bw', I), ('depth', I),
+                ('visual', P), ('root', U), ('cls', I), ('bg', I), ('wg', I),
+                ('bs', I), ('bp', U), ('bpx', U), ('su', I), ('cm', U),
+                ('mi', I), ('map_state', I), ('aem', L), ('yem', L),
+                ('dnp', L), ('or_', I), ('scr', P)]
+class ClassHint(C.Structure):
+    _fields_ = [('res_name', P), ('res_class', P)]
+class Color(C.Structure):
+    _fields_ = [('pixel', U), ('red', C.c_ushort), ('green', C.c_ushort),
+                ('blue', C.c_ushort), ('flags', C.c_char), ('pad', C.c_char)]
+
+def bind():
+    x = C.CDLL('libX11.so.6')
+    for name, result, args in [
+        ('XOpenDisplay', P, [S]), ('XDefaultScreen', I, [P]),
+        ('XDefaultRootWindow', U, [P]), ('XDisplayWidth', I, [P,I]),
+        ('XDisplayHeight', I, [P,I]), ('XDefaultColormap', U, [P,I]),
+        ('XAllocNamedColor', I, [P,U,S,C.POINTER(Color),C.POINTER(Color)]),
+        ('XQueryTree', I, [P,U,C.POINTER(U),C.POINTER(U),C.POINTER(C.POINTER(U)),C.POINTER(N)]),
+        ('XGetWindowAttributes', I, [P,U,C.POINTER(Attrs)]),
+        ('XGetClassHint', I, [P,U,C.POINTER(ClassHint)]),
+        ('XFree', I, [P]), ('XCreateSimpleWindow', U, [P,U,I,I,N,N,N,U,U]),
+        ('XChangeWindowAttributes', I, [P,U,U,C.POINTER(SetAttrs)]),
+        ('XStoreName', I, [P,U,S]), ('XCreateGC', P, [P,U,U,P]),
+        ('XSetForeground', I, [P,P,U]), ('XFillRectangle', I, [P,U,P,I,I,N,N]),
+        ('XDrawString', I, [P,U,P,I,I,S,I]), ('XLoadFont', U, [P,S]),
+        ('XListFonts', C.POINTER(S), [P,S,I,C.POINTER(I)]), ('XFreeFontNames', I, [C.POINTER(S)]),
+        ('XSetFont', I, [P,P,U]), ('XMapRaised', I, [P,U]),
+        ('XUnmapWindow', I, [P,U]), ('XDestroyWindow', I, [P,U]),
+        ('XFreeGC', I, [P,P]), ('XSync', I, [P,I]), ('XCloseDisplay', I, [P])]:
+        f = getattr(x,name)
+        f.restype, f.argtypes = result,args
+    return x
+
+def is_camera_up(x, dpy, root, own):
+    # Walk visible descendants too (reparenting WM). Any query failure or
+    # excess complexity is treated as unknown => no overlay.
+    stack = [root]
+    budget = 1024
+    while stack:
+        node = stack.pop()
+        rr, pr, n = U(), U(), N()
+        kids = C.POINTER(U)()
+        if not x.XQueryTree(dpy,node,C.byref(rr),C.byref(pr),C.byref(kids),C.byref(n)):
+            return True
+        try:
+            if n.value > budget:
+                return True
+            budget -= n.value
+            for i in range(n.value):
+                w = kids[i]
+                if w == own:
+                    continue
+                wa = Attrs()
+                if not x.XGetWindowAttributes(dpy,w,C.byref(wa)):
+                    return True
+                if wa.map_state != 2:
+                    continue
+                hint = ClassHint()
+                if x.XGetClassHint(dpy,w,C.byref(hint)):
+                    try:
+                        if any(C.string_at(p).lower() == b'appcamera'
+                               for p in (hint.res_name,hint.res_class) if p):
+                            return True
+                    finally:
+                        for p in (hint.res_name,hint.res_class):
+                            if p:
+                                x.XFree(p)
+                stack.append(w)
+        finally:
+            if kids:
+                x.XFree(kids)
+    return False
+
+def remaining(age):
+    return max(0, 60 - int(age))
+
+def show_banner(path, parent):
+    x = bind()
+    d = x.XOpenDisplay(None)
+    if not d:
+        return
+    win = gc = None
+    try:
+        screen = x.XDefaultScreen(d)
+        root = x.XDefaultRootWindow(d)
+        sw, sh = x.XDisplayWidth(d,screen), x.XDisplayHeight(d,screen)
+        if sw < 680 or sh < 300:
+            return
+        w,h = min(860, sw-40), 146
+        cmap = x.XDefaultColormap(d,screen)
+        def color(value):
+            a,b = Color(),Color()
+            if not x.XAllocNamedColor(d,cmap,value,C.byref(a),C.byref(b)):
+                raise RuntimeError('color unavailable')
+            return a.pixel
+        dark, white, muted, track = [color(v) for v in (b'#14212B',b'#FFFFFF',b'#B8CDDA',b'#344957')]
+        accents = dict((k,color(v)) for k,v in [('run',b'#29B6F6'),('ok',b'#43D17A'),('fail',b'#F05252'),('stock',b'#FFA726')])
+        win = x.XCreateSimpleWindow(d,root,(sw-w)//2, max(12,sh//9),w,h,0,white,dark)
+        a = SetAttrs()
+        a.override_redirect = 1
+        x.XChangeWindowAttributes(d,win,1 << 9,C.byref(a))
+        x.XStoreName(d,win,b'DH GCS Install Progress')
+        gc = x.XCreateGC(d,win,0,None)
+        if not gc:
+            return
+        # "fixed" is the standard X11 fallback and avoids font dependencies.
+        names_n = I()
+        names = x.XListFonts(d,b'-*-fixed-bold-r-normal-*-20-*-*-*-*-*-iso8859-1',1,C.byref(names_n))
+        try:
+            font = x.XLoadFont(d,names[0] if names and names_n.value else b'fixed')
+        finally:
+            if names:
+                x.XFreeFontNames(names)
+        x.XSetFont(d,gc,font)
+        def rect(c, xx, yy, ww, hh):
+            x.XSetForeground(d,gc,c)
+            x.XFillRectangle(d,win,gc,xx,yy,ww,hh)
+        def label(c,xx,yy,value):
+            value = value.encode('ascii')
+            x.XSetForeground(d,gc,c)
+            x.XDrawString(d,win,gc,xx,yy,value,len(value))
+        visible = False
+        started = time.time()
+        while os.getppid() == parent and time.time()-started < MAX_AGE:
+            result = read_status(path)
+            if result is None:
+                break
+            status, age = result
+            if status is None or is_camera_up(x,d,root,win):
+                if visible:
+                    x.XUnmapWindow(d,win)
+                    x.XSync(d,0)
+                    visible = False
+                time.sleep(0.10)
+                continue
+            pct,title,detail,state = status
+            if state == 'ok' and remaining(age) == 0:
+                break
+            if not visible:
+                x.XMapRaised(d,win)
+                visible = True
+            accent = accents[state]
+            rect(dark,0,0,w,h)
+            rect(accent,0,0,8,h)
+            label(accent,24,25,'GENESIS DH / GCS INSTALLER')
+            label(white,24,54,title)
+            label(white,w-68,54,'%d%%' % pct)
+            label(muted,24,78,detail)
+            rect(track,24,96,w-48,14)
+            if pct:
+                rect(accent,24,96,(w-48)*pct//100,14)
+            if state == 'ok':
+                label(white,24,132,'Wait %02d seconds before turning off ignition.' % remaining(age))
+            elif state == 'fail':
+                label(white,24,132,'Keep power on until the original update screen closes.')
+            elif state == 'stock':
+                label(white,24,132,'After restart, tap Update on the stock screen.')
+            else:
+                label(muted,24,132,'Keep ignition on. Do not remove the SD card.')
+            x.XSync(d,0)
+            time.sleep(0.10)
+    finally:
+        if gc:
+            x.XFreeGC(d,gc)
+        if win:
+            x.XDestroyWindow(d,win)
+        x.XCloseDisplay(d)
+
+if __name__ == '__main__':
+    try:
+        show_banner(sys.argv[1], int(sys.argv[2]))
+    except Exception:
+        # Missing X11, fonts, display, or any other presentation problem
+        # must never affect the installer.
+        pass
+DH_PROGRESS_PY
+    ) >/dev/null 2>&1 &
+    return 0
+}
+
+
+# SD mount ownership: never remount an already-writable or unknown path.
+# Match the exact mountpoint, not a similarly named device or parent FS.
+sd_mount_mode() {
+    SD_MOUNT_PATH="$OUTBASE" awk '
+        {
+            mp=$2
+            gsub(/\\040/, " ", mp)
+            if (mp != ENVIRON["SD_MOUNT_PATH"]) next
+            found++
+            n=split($4, opts, ",")
+            for (i=1; i<=n; i++) {
+                if (opts[i]=="ro" || opts[i]=="rw") {
+                    if (mode!="") bad=1
+                    mode=opts[i]
+                }
+            }
+        }
+        END {
+            if (found==1 && !bad && (mode=="ro" || mode=="rw")) print mode
+            else exit 1
+        }
+    ' /proc/mounts
+}
+
+sd_remount() {
+    ( mount -n -o "remount,$1" "$OUTBASE" 2>/dev/null ||
+      mount -o "remount,$1" "$OUTBASE" 2>/dev/null ) &&
+        [ "$(sd_mount_mode)" = "$1" ]
+}
+
+sd_restore_ro() {
+    [ "$SD_RESTORE_RO" = 1 ] || return 0
+    sd_sync_ok=0
+    sync || sd_sync_ok=1
+    sd_current_mode=$(sd_mount_mode) || {
+        echo "WARNING: SD mountpoint no longer verified: $OUTBASE" >&2
+        return 1
+    }
+    if [ "$sd_current_mode" = rw ]; then
+        sd_remount ro || {
+            echo "WARNING: SD read-only remount not verified: $OUTBASE" >&2
+            return 1
+        }
+    fi
+    [ "$sd_sync_ok" = 0 ] || return 1
+    SD_RESTORE_RO=0
+}
+
+entry_cleanup() {
+    entry_rc=$?
+    sd_restore_ro || entry_rc=1
+    if [ "$DH_GCS_PROGRESS_DIR" = /tmp/dh_proj_entry.lock ]; then
+        rm -f /tmp/dh_gcs_progress "$DH_GCS_PROGRESS_DIR/progress.$$" 2>/dev/null || true
+    fi
+    rmdir /tmp/dh_proj_entry.lock 2>/dev/null || true
+    trap - 0
+    exit "$entry_rc"
+}
+trap entry_cleanup 0
 for d in /navi /media/front_usb/* /rw_data/media/front_usb/* /media/rear_usb/* /rw_data/media/rear_usb/* /mnt/*; do
     if [ -f "$d/g80_overlay.tar" ]; then
         OUTBASE="$d"
@@ -28,11 +345,19 @@ if [ -z "$OUTBASE" ]; then
 fi
 
 if [ -z "$OUTBASE" ]; then
-    rmdir /tmp/dh_proj_entry.lock 2>/dev/null
     exit 1
 fi
 
-mount -n -o remount,rw "$OUTBASE" 2>/dev/null || mount -o remount,rw "$OUTBASE" 2>/dev/null || true
+SD_INITIAL_MODE=$(sd_mount_mode) || {
+    echo "FATAL: SD mountpoint not verified: $OUTBASE" >&2
+    exit 1
+}
+if [ "$SD_INITIAL_MODE" = ro ]; then
+    # Record ownership before attempting the change, so even a partially
+    # successful remount is restored on any normal exit path.
+    SD_RESTORE_RO=1
+    sd_remount rw || { echo "FATAL: cannot make SD writable: $OUTBASE" >&2; exit 1; }
+fi
 
 LOGDIR="$OUTBASE/proj_logs"
 mkdir -p "$LOGDIR" 2>/dev/null
@@ -53,19 +378,213 @@ fi
     echo "MODE=$MODE PID=$$ OUTBASE=$OUTBASE SRC=$RUNNER_SRC ARGS=$@"
 } > "$LOGDIR/00_entry.log" 2>&1
 
-cp -f "$RUNNER_SRC" /tmp/dh_active_runner.sh
-chmod 755 /tmp/dh_active_runner.sh
-sync
+cp -f "$RUNNER_SRC" /tmp/dh_active_runner.sh &&
+    chmod 755 /tmp/dh_active_runner.sh && sync || exit 1
+
+if [ "$MODE" = install_v1 ]; then
+    DH_GCS_PROGRESS_DIR=/tmp/dh_proj_entry.lock
+    export DH_GCS_PROGRESS_DIR
+    if rm -f /tmp/dh_gcs_progress 2>/dev/null; then
+        progress_write '10|1/4 File check|Verifying 23 payload files...|run' || true
+        [ ! -f /tmp/dh_gcs_progress ] || start_progress_banner || true
+    fi
+fi
 
 if command -v setsid >/dev/null 2>&1; then
     setsid /bin/sh /tmp/dh_active_runner.sh "$OUTBASE" </dev/null >"$RUNNER_LOG" 2>&1 &
 else
     nohup /bin/sh /tmp/dh_active_runner.sh "$OUTBASE" </dev/null >"$RUNNER_LOG" 2>&1 &
 fi
+RUN_PID=$!
 
-# Hold AppUpgrade so stock AppSettings does not trigger premature reboot
+# BusyBox/POSIX mv -i refuses an occupied file on EOF, but may return 0
+# when skipping. Verify the actual result and content, not merely its status.
+retire_one_trigger() {
+    retire_src=$1
+    retire_dst=$2
+    [ -f "$retire_src" ] && [ ! -L "$retire_src" ] &&
+        [ ! -e "$retire_dst" ] && [ ! -L "$retire_dst" ] || return 1
+    retire_digest=$(md5sum < "$retire_src") || return 1
+    retire_mv_rc=0
+    mv -i "$retire_src" "$retire_dst" </dev/null || retire_mv_rc=$?
+    sync || return 1
+    [ "$retire_mv_rc" = 0 ] &&
+        [ ! -e "$retire_src" ] && [ ! -L "$retire_src" ] &&
+        [ -f "$retire_dst" ] && [ ! -L "$retire_dst" ] &&
+        [ "$(md5sum < "$retire_dst")" = "$retire_digest" ]
+}
+
+# Retire only the two canonical SD-root triggers after this run's verified
+# stage success. Never overwrite a prior recovery copy, or remove any file.
+retire_install_triggers() {
+    [ "$RUN_RC" = 0 ] || return 1
+    if [ -e "$OUTBASE/KEEP_INSTALLER" ] || [ -L "$OUTBASE/KEEP_INSTALLER" ]; then
+        echo "=== KEEP_INSTALLER: installation triggers preserved ===" >> "$LOGDIR/00_entry.log"
+        return 0
+    fi
+    # The stock map card contains MAP or DATA. Dedicated installer SD/USB
+    # media remain reusable; neither an unknown path nor a symlink is a map.
+    if ! { [ -d "$OUTBASE/MAP" ] && [ ! -L "$OUTBASE/MAP" ]; } &&
+       ! { [ -d "$OUTBASE/DATA" ] && [ ! -L "$OUTBASE/DATA" ]; }; then
+        echo "=== dedicated update SD: installation triggers preserved ===" >> "$LOGDIR/00_entry.log"
+        return 0
+    fi
+    # A runner exit 0 by itself is insufficient (e.g. duplicate runner or
+    # a wrapper that returned before the installer actually staged a candidate).
+    grep -Fxq "STAGING_VERIFIED=1" "$RUNNER_LOG" 2>/dev/null || {
+        echo "WARNING: no current staging receipt; installation triggers preserved" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    [ "$(sd_mount_mode)" = rw ] || {
+        echo "WARNING: SD not confirmed writable; installation triggers preserved" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    marker="$OUTBASE/INSTALL_GCS_V1"
+    entry="$OUTBASE/AppUpgrade"
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ -f "$entry" ] && [ ! -L "$entry" ] &&
+        [ ! -e "$marker.done" ] && [ ! -L "$marker.done" ] &&
+        [ ! -e "$entry.installed" ] && [ ! -L "$entry.installed" ] || {
+        echo "WARNING: canonical trigger or destination ambiguous; installation triggers preserved" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    # The running installer emits the hash of the verified packaged entry.
+    # Never rename a stock/foreign AppUpgrade substituted during staging.
+    entry_digest=$(md5sum "$entry" 2>/dev/null | awk '{print $1}')
+    [ -n "$entry_digest" ] &&
+        grep -Fxq "STAGING_APPUPGRADE_MD5=$entry_digest" "$RUNNER_LOG" 2>/dev/null || {
+        echo "WARNING: AppUpgrade identity not verified; installation triggers preserved" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    # Disable stock's entry first. Each same-directory rename is atomic, but
+    # the pair is not: interruption after the first rename still suppresses
+    # the repeated popup. If the second fails, keep both surviving names.
+    retire_one_trigger "$entry" "$entry.installed" || {
+        echo "WARNING: AppUpgrade retirement incomplete; inspect SD names" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    retire_one_trigger "$marker" "$marker.done" || {
+        echo "WARNING: marker retirement incomplete; AppUpgrade.installed retained" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    echo "=== staging verified; AppUpgrade.installed and INSTALL_GCS_V1.done retained ===" >> "$LOGDIR/00_entry.log"
+}
+
+# One-shot stock reboot support (see installer/recovery_guard_v1.sh and
+# installer/install_gcs_v1.sh exit 10 / NEEDS_STOCK_REBOOT=1).
+sd_has_marker() {
+    # Same names the boot guard accepts, rooted on this SD card.
+    [ -e "$OUTBASE/$1" ] || [ -e "$OUTBASE/$1.txt" ] || [ -e "$OUTBASE/$1.TXT" ] ||
+        [ -e "$OUTBASE/$2" ] || [ -e "$OUTBASE/$2.txt" ]
+}
+guard_supports_once() {
+    [ -f "$GUARD_ACTIVE" ] && [ ! -L "$GUARD_ACTIVE" ] && [ -x "$GUARD_ACTIVE" ] || return 1
+    [ "$(md5sum "$GUARD_ACTIVE" 2>/dev/null | awk '{print $1}')" = "$MD5_RECOVERY_GUARD_SH" ] || return 1
+    grep -q 'DISABLE_GCS_ONCE' "$GUARD_ACTIVE" 2>/dev/null
+}
+once_marker_receipt_ok() {
+    # Only the packaged active entry and a verified INSTALL_GCS_V1 marker may
+    # request a stock reboot. Empty marker and "INSTALL_V1\n" are accepted.
+    [ -f "$OUTBASE/AppUpgrade" ] && [ ! -L "$OUTBASE/AppUpgrade" ] &&
+        [ -f "$OUTBASE/INSTALL_GCS_V1" ] && [ ! -L "$OUTBASE/INSTALL_GCS_V1" ] || return 1
+    receipt_md5=$(md5sum "$OUTBASE/INSTALL_GCS_V1" 2>/dev/null | awk '{print $1}') || return 1
+    [ -n "$receipt_md5" ] &&
+        { [ "$receipt_md5" = d41d8cd98f00b204e9800998ecf8427e ] ||
+          [ "$receipt_md5" = "$(printf 'INSTALL_V1\n' | md5sum | awk '{print $1}')" ]; }
+}
+write_once_marker() {
+    # Create-only empty marker, flushed to disk. Never overwrite user content.
+    [ "$(sd_mount_mode)" = rw ] || return 1
+    [ ! -e "$OUTBASE/DISABLE_GCS_ONCE" ] && [ ! -L "$OUTBASE/DISABLE_GCS_ONCE" ] || return 1
+    ( umask 077; set -C; : > "$OUTBASE/DISABLE_GCS_ONCE" ) || return 1
+    sync || return 1
+    [ -f "$OUTBASE/DISABLE_GCS_ONCE" ] && [ ! -L "$OUTBASE/DISABLE_GCS_ONCE" ]
+}
+
+# Hold AppUpgrade so stock AppSettings does not trigger premature reboot.
+# For install_v1, poll the installer: if it fails (non-zero exit) release after a short
+# pause (20s) instead of keeping the stock update screen frozen for the full 600s.
+# On verified success the triggers are retired, the SD is restored read-only and
+# data is synced, so only a short confirmation hold (HOLD_AFTER_SUCCESS_S) remains.
+# Bounded to the original 600s budget so a bad edit cannot lengthen the wait.
+HOLD_AFTER_SUCCESS_S=60
+case "$HOLD_AFTER_SUCCESS_S" in ''|*[!0-9]*) HOLD_AFTER_SUCCESS_S=60 ;; esac
+[ "$HOLD_AFTER_SUCCESS_S" -le 600 ] || HOLD_AFTER_SUCCESS_S=600
 if [ "$MODE" = "install_v1" ]; then
-    sleep 600
+    WAITED=0
+    while kill -0 "$RUN_PID" 2>/dev/null; do
+        sleep 5
+        WAITED=$((WAITED + 5))
+        if [ "$WAITED" -eq 600 ]; then
+            echo "=== installer still active after 600s; holding for safe completion ===" >> "$LOGDIR/00_entry.log" 2>&1
+        fi
+    done
+    wait "$RUN_PID"
+    RUN_RC=$?
+    if [ "$RUN_RC" -ne 0 ]; then
+        if [ "$RUN_RC" = 10 ] && grep -Fxq "NEEDS_STOCK_REBOOT=1" "$RUNNER_LOG" 2>/dev/null; then
+            # /app was already mounted: installer staged nothing and both
+            # AppUpgrade and INSTALL_GCS_V1 stay armed for the stock boot.
+            once_detail="Add DISABLE_GCS to the SD card, reboot, then tap Update"
+            if sd_has_marker UNINSTALL_GCS uninstall_gcs; then
+                once_reason="UNINSTALL_GCS present; restore takes priority on next boot"
+                once_detail="UNINSTALL_GCS is on the SD card: reboot to start restore"
+            elif sd_has_marker DISABLE_GCS disable_gcs; then
+                if guard_supports_once; then
+                    once_reason="persistent DISABLE_GCS already present; no one-shot marker written"
+                    once_detail="DISABLE_GCS on SD: reboot, Update, then remove it and restart"
+                else
+                    once_reason="legacy guard and persistent DISABLE_GCS present"
+                    once_detail="Old guard: keep DISABLE_GCS, reboot, then tap Update"
+                fi
+            elif ! guard_supports_once; then
+                once_reason="active guard is not verified for DISABLE_GCS_ONCE; manual DISABLE_GCS required"
+                once_detail="Old guard: add DISABLE_GCS to SD, reboot, then tap Update"
+            elif ! once_marker_receipt_ok; then
+                once_reason="INSTALL_GCS_V1 receipt not verified; manual DISABLE_GCS required"
+            elif [ "$(sd_mount_mode)" != rw ]; then
+                once_reason="SD not confirmed writable; manual DISABLE_GCS required"
+            elif sd_has_marker DISABLE_GCS_ONCE disable_gcs_once; then
+                once_reason="DISABLE_GCS_ONCE already present; reboot once to stock"
+                once_detail="Reboot once, then tap Update again"
+            elif write_once_marker; then
+                once_reason="DISABLE_GCS_ONCE created; reboot once to stock"
+                once_detail="Reboot once, then tap Update again"
+            else
+                once_reason="could not write DISABLE_GCS_ONCE; manual DISABLE_GCS required"
+            fi
+            echo "=== stock reboot required (rc=$RUN_RC): $once_reason ===" >> "$LOGDIR/00_entry.log" 2>&1
+            sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
+            progress_write "100|REBOOT TO STOCK FIRST|$once_detail|stock" || true
+            sleep 20
+        else
+            echo "=== install failed (rc=$RUN_RC); short 20s wait ===" >> "$LOGDIR/00_entry.log" 2>&1
+            sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
+            progress_write '100|INSTALL FAILED|Check SD proj_logs/00_entry.log|fail' || true
+            sleep 20
+        fi
+    else
+        clean_ok=1
+        retire_install_triggers || clean_ok=0
+        # No more installation writes while holding the stock update screen.
+        # A failed restoration or sync keeps the original 600s hold budget.
+        sd_restore_ro || { echo "WARNING: will retry SD restoration on exit" >&2; clean_ok=0; }
+        sync || clean_ok=0
+        if [ "$clean_ok" = 1 ]; then
+            echo "=== install completed (elapsed=${WAITED}s); holding ${HOLD_AFTER_SUCCESS_S}s before exit ===" >> "$LOGDIR/00_entry.log" 2>&1
+            if grep -Fxq "STAGING_VERIFIED=1" "$RUNNER_LOG" 2>/dev/null; then
+                progress_write '100|INSTALL COMPLETE|Please turn off ignition after countdown|ok' || true
+            else
+                progress_write '100|INSTALL FAILED|Check SD proj_logs/00_entry.log|fail' || true
+            fi
+            sleep "$HOLD_AFTER_SUCCESS_S"
+        else
+            progress_write '100|INSTALL FAILED|Check SD proj_logs/00_entry.log|fail' || true
+            if [ "$WAITED" -lt 600 ]; then
+                # Keep the original total hold budget, not another 600 seconds.
+                sleep $((600 - WAITED))
+            fi
+        fi
+    fi
 else
     sleep 300
 fi
