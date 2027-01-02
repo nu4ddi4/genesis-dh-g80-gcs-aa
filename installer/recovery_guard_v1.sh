@@ -106,6 +106,228 @@ retire_reset() {
     fi
     [ "$ok" = 1 ] && ! marker RESET_GCS_WATCHDOG reset_gcs_watchdog
 }
+
+# Only the internal staging manifest may authorize SD artifact quarantine.
+# Never infer ownership from filenames alone; all names are relative basenames
+# from this fixed allowlist, and every moved file must match its recorded MD5.
+sd_cleanup_manifest_valid() {
+    [ -f "$1" ] && [ ! -L "$1" ] && awk '
+        BEGIN {
+            n=split("g80_overlay.tar g80_patch_v3.tar g80_manual_v16.tar g80_18_upgrade.xml UIStateManagerDaemon_v30 AppProjection_v28 APPNAVI_v25 dhavn_wm_v18 AppSettings_v11 AppHomeMenu_v11 AppBtPhone_v11 AppStandBy_v11 libqmlstatusbarplugin_v13.so liblinux-head-unit_v21.so libAAPMediaFramework_v21.so libiPodController_v6.so librpmclient_v18.so asound_v27.conf libaa_hud_bridge.so libnavi_tbt_guard.so boot_hook_v1.sh post_boot_v1.sh recovery_guard_v1.sh", names, " ")
+            for (i=1; i<=n; i++) required[names[i]]=1
+            optional["AppUpgrade"]=1
+            optional["install_gcs_v1.sh"]=1
+            optional["INSTALL_GCS_V1"]=1
+            optional["HOW_TO_INSTALL.txt"]=1
+            optional["AA_DPI.txt"]=1
+        }
+        NR>28 { bad=1; exit }
+        NF!=2 || length($1)!=32 || $1 !~ /^[0-9a-f]+$/ { bad=1; next }
+        {
+            if (!($2 in required) && !($2 in optional)) bad=1
+            if (seen[$2]++) bad=1
+            if ($2 in required) count++
+        }
+        END { exit (bad || count!=23) }
+    ' "$1"
+}
+sd_cleanup_match() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+        [ "$(md5sum < "$1" 2>/dev/null | awk '{print $1}')" = "$2" ]
+}
+sd_cleanup_stock_match() {
+    [ -f "$1" ] && [ ! -L "$1" ] && command -v sha256sum >/dev/null 2>&1 &&
+        [ "$(sha256sum < "$1" 2>/dev/null | awk '{print $1}')" = ebe569cf954df306c37380ae8e7c1f79e64b9b2f67906abcd70519e878899246 ]
+}
+sd_cleanup_mount_mode() {
+    SD_MOUNT_PATH="$SD" awk '
+        $2 == ENVIRON["SD_MOUNT_PATH"] {
+            found++
+            n=split($4, opts, ",")
+            for (i=1; i<=n; i++) {
+                if (opts[i]=="ro" || opts[i]=="rw") {
+                    if (mode!="") bad=1
+                    mode=opts[i]
+                }
+            }
+        }
+        END {
+            if (found==1 && !bad && (mode=="ro" || mode=="rw")) print mode
+            else exit 1
+        }
+    ' /proc/mounts
+}
+sd_cleanup_remount() {
+    (mount -n -o "remount,$1" "$SD" 2>/dev/null ||
+        mount -o "remount,$1" "$SD" 2>/dev/null) &&
+        [ "$(sd_cleanup_mount_mode)" = "$1" ]
+}
+sd_cleanup_restore_ro() {
+    [ "$cleanup_owned_ro" = 1 ] || return 0
+    cleanup_sync_ok=0
+    sync || cleanup_sync_ok=1
+    cleanup_mode=$(sd_cleanup_mount_mode) || return 1
+    if [ "$cleanup_mode" = rw ]; then
+        sd_cleanup_remount ro || return 1
+    fi
+    [ "$cleanup_sync_ok" = 0 ]
+}
+sd_cleanup_move() {
+    # mv -i may return success after declining a collision on EOF. Check the
+    # source disappeared and the actual destination retained the expected bytes.
+    sd_cleanup_match "$1" "$3" &&
+        [ ! -e "$2" ] && [ ! -L "$2" ] || return 1
+    cleanup_mv_rc=0
+    mv -i "$1" "$2" </dev/null || cleanup_mv_rc=$?
+    sync || return 1
+    [ "$cleanup_mv_rc" = 0 ] && [ ! -e "$1" ] && [ ! -L "$1" ] &&
+        sd_cleanup_match "$2" "$3"
+}
+cleanup_sd_artifacts() {
+    # Only after the internal factory restore and its durable receipt succeed.
+    [ -d "$SD" ] && [ ! -L "$SD" ] || return 0
+    if [ -e "$SD/KEEP_INSTALLER" ] || [ -L "$SD/KEEP_INSTALLER" ]; then
+        log "KEEP_INSTALLER: SD files preserved"
+        return 0
+    fi
+    if ! { [ -d "$SD/MAP" ] && [ ! -L "$SD/MAP" ]; } &&
+       ! { [ -d "$SD/DATA" ] && [ ! -L "$SD/DATA" ]; }; then
+        log "update-only SD: installer files preserved"
+        return 0
+    fi
+    cleanup_manifest="$G/sd_artifacts.v1"
+    if ! sd_cleanup_manifest_valid "$cleanup_manifest"; then
+        log "no valid internal SD artifact manifest; SD files preserved"
+        return 0
+    fi
+    cleanup_plan=
+    # Preflight the entire plan before touching the card. A changed core file
+    # may belong to a different package, so leave all files in that case.
+    while IFS=' ' read -r cleanup_hash cleanup_canonical cleanup_extra; do
+        case "$cleanup_canonical" in
+            AppUpgrade) cleanup_names="AppUpgrade AppUpgrade.installed"; cleanup_optional=1 ;;
+            INSTALL_GCS_V1) cleanup_names="INSTALL_GCS_V1 INSTALL_GCS_V1.done"; cleanup_optional=1 ;;
+            install_gcs_v1.sh|HOW_TO_INSTALL.txt|AA_DPI.txt) cleanup_names="$cleanup_canonical"; cleanup_optional=1 ;;
+            *) cleanup_names="$cleanup_canonical"; cleanup_optional=0 ;;
+        esac
+        for cleanup_name in $cleanup_names; do
+            cleanup_path="$SD/$cleanup_name"
+            [ -e "$cleanup_path" ] || [ -L "$cleanup_path" ] || continue
+            if ! sd_cleanup_match "$cleanup_path" "$cleanup_hash"; then
+                log "SD artifact not verified; preserving $cleanup_name"
+                [ "$cleanup_optional" = 1 ] || return 1
+                continue
+            fi
+            cleanup_plan="$cleanup_plan $cleanup_name:$cleanup_hash"
+        done
+    done < "$cleanup_manifest"
+    cleanup_restore_stock=0
+    if [ -e "$SD/AppUpgrade.stock.bak" ] || [ -L "$SD/AppUpgrade.stock.bak" ]; then
+        if sd_cleanup_stock_match "$SD/AppUpgrade.stock.bak"; then
+            if [ ! -e "$SD/AppUpgrade" ] && [ ! -L "$SD/AppUpgrade" ]; then
+                cleanup_restore_stock=1
+            else
+                case "$cleanup_plan" in *" AppUpgrade:"*) cleanup_restore_stock=1 ;; esac
+            fi
+        else
+            log "stock AppUpgrade backup unverified; retained, not restored"
+        fi
+    fi
+    if [ -z "$cleanup_plan" ] && [ "$cleanup_restore_stock" = 0 ]; then
+        log "no verified SD patch files to quarantine"
+        return 0
+    fi
+    cleanup_dir="$SD/.dh_gcs_uninstalled.$$"
+    [ ! -e "$cleanup_dir" ] && [ ! -L "$cleanup_dir" ] || return 1
+    cleanup_owned_ro=0
+    if [ -z "$ROOT" ]; then
+        cleanup_initial=$(sd_cleanup_mount_mode) || return 1
+        if [ "$cleanup_initial" = ro ]; then
+            cleanup_owned_ro=1
+            sd_cleanup_remount rw || {
+                sd_cleanup_restore_ro || log "SD read-only restoration failed"
+                return 1
+            }
+        fi
+    fi
+    cleanup_ok=1
+    cleanup_moved=
+    if ! mkdir "$cleanup_dir"; then
+        cleanup_ok=0
+    else
+        # Move patched AppUpgrade first when it is present, so a partial
+        # interruption cannot leave the old update launcher active.
+        cleanup_order=
+        for cleanup_item in $cleanup_plan; do
+            cleanup_name=$(printf '%s' "$cleanup_item" | cut -d: -f1)
+            case "$cleanup_name" in AppUpgrade) cleanup_order="$cleanup_item $cleanup_order" ;; *) cleanup_order="$cleanup_order $cleanup_item" ;; esac
+        done
+        for cleanup_item in $cleanup_order; do
+            cleanup_name=$(printf '%s' "$cleanup_item" | cut -d: -f1)
+            cleanup_hash=$(printf '%s' "$cleanup_item" | cut -d: -f2)
+            if sd_cleanup_move "$SD/$cleanup_name" "$cleanup_dir/$cleanup_name" "$cleanup_hash"; then
+                cleanup_moved="$cleanup_item $cleanup_moved"
+            else
+                # A failed sync may have followed a successful rename.
+                if [ ! -e "$SD/$cleanup_name" ] && [ ! -L "$SD/$cleanup_name" ] &&
+                    sd_cleanup_match "$cleanup_dir/$cleanup_name" "$cleanup_hash"; then
+                    cleanup_moved="$cleanup_item $cleanup_moved"
+                fi
+                cleanup_ok=0
+                break
+            fi
+        done
+        if [ "$cleanup_ok" = 1 ] && [ "$cleanup_restore_stock" = 1 ]; then
+            # Restore only the known DH stock file and never overwrite an
+            # existing active entry. Keep the original backup in place.
+            cleanup_stock_temp="$cleanup_dir/AppUpgrade.stock.restore.tmp"
+            if [ ! -e "$SD/AppUpgrade" ] && [ ! -L "$SD/AppUpgrade" ] &&
+                [ ! -e "$cleanup_stock_temp" ] && [ ! -L "$cleanup_stock_temp" ] &&
+                sd_cleanup_stock_match "$SD/AppUpgrade.stock.bak" &&
+                cp -p "$SD/AppUpgrade.stock.bak" "$cleanup_stock_temp" && sync &&
+                sd_cleanup_stock_match "$cleanup_stock_temp"; then
+                cleanup_stock_md5=$(md5sum < "$cleanup_stock_temp" | awk '{print $1}')
+                if sd_cleanup_move "$cleanup_stock_temp" "$SD/AppUpgrade" "$cleanup_stock_md5" &&
+                    sd_cleanup_stock_match "$SD/AppUpgrade"; then
+                    log "verified DH stock AppUpgrade restored; original backup retained"
+                else
+                    cleanup_ok=0
+                fi
+            else
+                cleanup_ok=0
+            fi
+        elif [ "$cleanup_ok" = 1 ] && [ ! -e "$SD/AppUpgrade" ] && [ ! -L "$SD/AppUpgrade" ]; then
+            log "no verified DH stock AppUpgrade backup available; cannot reconstruct original"
+        fi
+    fi
+    if [ "$cleanup_ok" != 1 ]; then
+        log "SD quarantine incomplete; attempting no-overwrite rollback; all data retained"
+        for cleanup_item in $cleanup_moved; do
+            cleanup_name=$(printf '%s' "$cleanup_item" | cut -d: -f1)
+            cleanup_hash=$(printf '%s' "$cleanup_item" | cut -d: -f2)
+            sd_cleanup_move "$cleanup_dir/$cleanup_name" "$SD/$cleanup_name" "$cleanup_hash" ||
+                log "SD rollback incomplete: inspect $cleanup_dir/$cleanup_name"
+        done
+    fi
+    sync || cleanup_ok=0
+    sd_cleanup_restore_ro || { log "SD read-only restoration failed"; cleanup_ok=0; }
+    if [ "$cleanup_ok" = 1 ]; then
+        log "verified patch files preserved in $cleanup_dir"
+        if sd_cleanup_stock_match "$SD/AppUpgrade"; then
+            cleanup_entry_status="known DH stock AppUpgrade present"
+        elif [ -e "$SD/AppUpgrade" ] || [ -L "$SD/AppUpgrade" ]; then
+            cleanup_entry_status="existing unverified AppUpgrade preserved; not a full SD restore"
+        else
+            cleanup_entry_status="AppUpgrade absent; cannot reconstruct original without verified backup"
+        fi
+        log "$cleanup_entry_status"
+        durable "$G/sd_cleanup_result" "verified patch quarantine: $cleanup_dir; $cleanup_entry_status" || log "SD cleanup receipt not persisted"
+        return 0
+    fi
+    return 1
+}
+
+
 # A successful copy alone does not mean the root filesystem is protected.
 # Ignore the kernel's synthetic rootfs entry. Never block boot indefinitely.
 restore_root_ro() {
@@ -160,6 +382,7 @@ uninstall() {
     [ "$ok" = 1 ] || return 1
     durable "$G/last_result" "factory rc.sysinit restored and verified; recovery files retained" || return 1
     log "factory rc.sysinit restored and verified; recovery files retained"
+    cleanup_sd_artifacts || log "internal uninstall succeeded; SD cleanup incomplete, files retained"
     return 0
 }
 [ -d "$G" ] && [ ! -L "$G" ] || exit 0

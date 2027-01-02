@@ -284,6 +284,188 @@ exit "$rc"
         self.assertIn("verified", (self.rec / "last_result").read_text())
         self.assertTrue(self.ov.exists())  # deliberately retained recovery evidence
 
+
+    def sd_fixture(self, map_card=True, keep=False, variants=False, stock=False):
+        import re
+        install = GUARD.with_name("install_gcs_v1.sh").read_text()
+        names = re.findall(r'^verify_md5 "\$OUTBASE/([^"]+)"', install, re.M)
+        self.assertEqual(len(names), 23)
+        if map_card:
+            (self.sd / "MAP").mkdir()
+            (self.sd / "MAP" / "stock_map").write_bytes(b"map")
+        (self.sd / ".ver").write_bytes(b"stock version")
+        (self.sd / "HOW_TO_INSTALL.txt").write_bytes(b"unknown guide")
+        for marker in ("DISABLE_GCS", "RESET_GCS_WATCHDOG", "GCS_DIAG"):
+            (self.sd / marker).touch()
+        if keep:
+            (self.sd / "KEEP_INSTALLER").touch()
+        lines = []
+        for name in names:
+            path = self.sd / name
+            path.write_bytes(("verified fixture " + name).encode())
+            lines.append(f"{md5(path)} {name}\n")
+        entry = self.sd / ("AppUpgrade.installed" if variants else "AppUpgrade")
+        entry.write_bytes(b"verified entry")
+        lines.append(f"{md5(entry)} AppUpgrade\n")
+        if stock:
+            (self.sd / "AppUpgrade").write_bytes(b"\x7fELF stock")
+        marker = self.sd / ("INSTALL_GCS_V1.done" if variants else "INSTALL_GCS_V1")
+        marker.write_bytes(b"INSTALL_V1\n")
+        lines.append(f"{md5(marker)} INSTALL_GCS_V1\n")
+        script = self.sd / "install_gcs_v1.sh"
+        script.write_bytes(b"verified script")
+        lines.append(f"{md5(script)} install_gcs_v1.sh\n")
+        (self.rec / "sd_artifacts.v1").write_text("".join(lines))
+        self.rc.write_text("#!/bin/sh\n# hook\n")
+        self.backup.write_text("#!/bin/sh\nexit 0\n")
+        (self.rec / "rc.sysinit.orig.md5").write_text(md5(self.backup) + "\n")
+        (self.sd / "UNINSTALL_GCS").touch()
+        return names + [entry.name, marker.name, script.name]
+
+    def sd_quarantine(self):
+        dirs = list(self.sd.glob(".dh_gcs_uninstalled.*"))
+        self.assertEqual(len(dirs), 1)
+        return dirs[0]
+
+    def test_uninstall_map_quarantines_verified_artifacts_only(self):
+        names = self.sd_fixture(variants=True)
+        originals = {n: (self.sd / n).read_bytes() for n in names}
+        result = self.boot()
+        self.assert_active(result, False)
+        quarantine = self.sd_quarantine()
+        for name, contents in originals.items():
+            self.assertFalse((self.sd / name).exists(), name)
+            self.assertEqual((quarantine / name).read_bytes(), contents)
+        for name in (".ver", "MAP/stock_map", "HOW_TO_INSTALL.txt", "UNINSTALL_GCS", "DISABLE_GCS", "RESET_GCS_WATCHDOG", "GCS_DIAG"):
+            self.assertTrue((self.sd / name).exists(), name)
+        self.assertIn("cannot reconstruct original", result.stderr)
+        self.assertIn("AppUpgrade absent", (self.rec / "sd_cleanup_result").read_text())
+
+    def test_uninstall_recognized_optional_files_and_changed_config(self):
+        self.sd_fixture(variants=True)
+        guide = self.sd / "HOW_TO_INSTALL.txt"
+        dpi = self.sd / "AA_DPI.txt"
+        guide.write_bytes(b"verified package guide")
+        dpi.write_bytes(b"190")
+        with (self.rec / "sd_artifacts.v1").open("a") as out:
+            out.write(f"{md5(guide)} HOW_TO_INSTALL.txt\n")
+            out.write(f"{md5(dpi)} AA_DPI.txt\n")
+        dpi.write_bytes(b"200")
+        self.assert_active(self.boot(), False)
+        self.assertFalse(guide.exists())
+        self.assertEqual((self.sd_quarantine() / guide.name).read_bytes(), b"verified package guide")
+        self.assertEqual(dpi.read_bytes(), b"200")
+
+    def test_uninstall_dedicated_preserves_package(self):
+        names = self.sd_fixture(map_card=False)
+        self.assert_active(self.boot(), False)
+        self.assertTrue(all((self.sd / n).exists() for n in names))
+        self.assertFalse(list(self.sd.glob(".dh_gcs_uninstalled.*")))
+
+    def test_uninstall_keep_preserves_map_package(self):
+        names = self.sd_fixture(keep=True)
+        self.assert_active(self.boot(), False)
+        self.assertTrue(all((self.sd / n).exists() for n in names))
+        self.assertFalse(list(self.sd.glob(".dh_gcs_uninstalled.*")))
+
+    def test_uninstall_failed_internal_restore_never_touches_sd(self):
+        names = self.sd_fixture()
+        (self.rec / "rc.sysinit.orig.md5").write_text("bad\n")
+        self.assert_active(self.boot(), False)
+        self.assertTrue(all((self.sd / n).exists() for n in names))
+        self.assertFalse(list(self.sd.glob(".dh_gcs_uninstalled.*")))
+
+    def test_uninstall_core_mismatch_aborts_entire_cleanup(self):
+        names = self.sd_fixture()
+        (self.sd / names[0]).write_bytes(b"different package")
+        self.assert_active(self.boot(), False)
+        self.assertTrue(all((self.sd / n).exists() for n in names))
+        self.assertFalse(list(self.sd.glob(".dh_gcs_uninstalled.*")))
+
+    def test_uninstall_invalid_manifest_preserves_all(self):
+        names = self.sd_fixture()
+        with (self.rec / "sd_artifacts.v1").open("a") as out:
+            out.write("0" * 32 + " ../stock_map\n")
+        self.assert_active(self.boot(), False)
+        self.assertTrue(all((self.sd / n).exists() for n in names))
+        self.assertFalse(list(self.sd.glob(".dh_gcs_uninstalled.*")))
+
+    def test_uninstall_active_stock_and_unknown_backup_preserved(self):
+        self.sd_fixture(variants=True, stock=True)
+        backup = self.sd / "AppUpgrade.stock.bak"
+        backup.write_bytes(b"unknown backup")
+        self.assert_active(self.boot(), False)
+        self.assertEqual((self.sd / "AppUpgrade").read_bytes(), b"\x7fELF stock")
+        self.assertEqual(backup.read_bytes(), b"unknown backup")
+        self.assertTrue((self.sd_quarantine() / "AppUpgrade.installed").exists())
+        self.assertIn("existing unverified AppUpgrade preserved", (self.rec / "sd_cleanup_result").read_text())
+
+    def test_verified_stock_backup_restores_copy_without_overwriting(self):
+        self.sd_fixture()
+        backup = self.sd / "AppUpgrade.stock.bak"
+        backup.write_bytes(b"synthetic known stock")
+        # Replace only the expected stock digest in a TEST-ONLY guard copy.
+        # No actual OEM artifacts are required or accessed.
+        known = "ebe569cf954df306c37380ae8e7c1f79e64b9b2f67906abcd70519e878899246"
+        simulated = self.root / "fixture-guard.sh"
+        simulated.write_text(GUARD.read_text().replace(known, hashlib.sha256(backup.read_bytes()).hexdigest()))
+        result = subprocess.run(["dash", str(simulated), "--test-root", str(self.root)], capture_output=True, text=True, timeout=20)
+        self.assert_active(result, False)
+        self.assertEqual((self.sd / "AppUpgrade").read_bytes(), backup.read_bytes())
+        self.assertEqual((self.sd_quarantine() / "AppUpgrade").read_bytes(), b"verified entry")
+        self.assertIn("known DH stock AppUpgrade present", (self.rec / "sd_cleanup_result").read_text())
+
+    def test_verified_backup_never_overwrites_active_unknown(self):
+        self.sd_fixture(variants=True, stock=True)
+        backup = self.sd / "AppUpgrade.stock.bak"
+        backup.write_bytes(b"synthetic known stock")
+        known = "ebe569cf954df306c37380ae8e7c1f79e64b9b2f67906abcd70519e878899246"
+        simulated = self.root / "fixture-guard.sh"
+        simulated.write_text(GUARD.read_text().replace(known, hashlib.sha256(backup.read_bytes()).hexdigest()))
+        result = subprocess.run(["dash", str(simulated), "--test-root", str(self.root)], capture_output=True, text=True, timeout=20)
+        self.assert_active(result, False)
+        self.assertEqual((self.sd / "AppUpgrade").read_bytes(), b"\x7fELF stock")
+        self.assertEqual(backup.read_bytes(), b"synthetic known stock")
+        self.assertTrue((self.sd_quarantine() / "AppUpgrade.installed").exists())
+
+    def test_cleanup_mount_and_rollback_with_fake_mounts(self):
+        self.sd_fixture()
+        mounts = self.root / "mounts"
+        mounts.write_text(f"fake {self.sd} vfat ro,relatime 0 0\n")
+        history = self.root / "history"
+        code = GUARD.read_text()
+        helpers = code[code.index("sd_cleanup_manifest_valid()"):code.index("# A successful copy alone")].replace("/proc/mounts", '"$MOUNTS"')
+        script = """
+SD=$1
+G=$2
+MOUNTS=$3
+HISTORY=$4
+ROOT=
+sync() { :; }
+log() { printf '%s\\n' "$*"; }
+durable() { printf '%s\\n' "$2" > "$1"; }
+mount() {
+    for arg in "$@"; do
+        case "$arg" in remount,ro) newmode=ro;; remount,rw) newmode=rw;; esac
+    done
+    printf '%s\\n' "$newmode" >> "$HISTORY"
+    printf 'fake %s vfat %s,relatime 0 0\\n' "$SD" "$newmode" > "$MOUNTS"
+}
+mv() {
+    case "$2" in "$SD/g80_patch_v3.tar") return 1;; esac
+    command mv "$@"
+}
+""" + helpers + "\ncleanup_sd_artifacts\n"
+        result = subprocess.run(["dash", "-c", script, "fixture", str(self.sd), str(self.rec), str(mounts), str(history)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(history.read_text().splitlines(), ["rw", "ro"])
+        self.assertIn("vfat ro,", mounts.read_text())
+        self.assertTrue((self.sd / "AppUpgrade").exists())
+        self.assertTrue((self.sd / "g80_overlay.tar").exists())
+        self.assertTrue((self.sd / "g80_patch_v3.tar").exists())
+        self.assertIn("rollback", result.stdout)
+
+
     def test_invalid_journal_never_activates(self):
         self.generation(self.ov, "known")
         self.journal("garbage")
