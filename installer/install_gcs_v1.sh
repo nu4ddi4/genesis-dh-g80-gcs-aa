@@ -22,8 +22,11 @@ MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
 MD5_BOOT_HOOK_SH="beffc1704e41bc9fb04a34c06dd7ebd5"
 MD5_POST_BOOT_SH="0996019045d1b0fcf8bfea6fd052d2ee"
-MD5_APPUPGRADE_SH="70f9380c2d687c015930e9183e309a93"
-MD5_RECOVERY_GUARD_SH="760e26c420809f44e43de2681824e946"
+MD5_APPUPGRADE_SH="ae76a87c133424cdf4a07cc936201c01"
+MD5_RECOVERY_GUARD_SH="d20fde66c8bee47fab66a5ebf0557cae"
+# Explicit migration allowlist: the single verified legacy guard shipped
+# through v1.2.3 / v27.1.x. Any other active guard still aborts strictly.
+MD5_RECOVERY_GUARD_LEGACY="760e26c420809f44e43de2681824e946"
 
 LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -124,8 +127,12 @@ if grep -Eq '(/rw_data/(aahu|dhcp|imirror)/|>>> aahu|>>> dhcp)' /home/meego/myip
 fi
 TARGET="${OV}_new"
 if grep -q " /app " /proc/mounts 2>/dev/null; then
-    log "FATAL: /app already mounted; boot stock with DISABLE_GCS before staging"
-    exit 1
+    # Distinct from a generic failure: nothing was staged, and AppUpgrade
+    # keeps AppUpgrade/INSTALL_GCS_V1 armed for the stock-boot retry.
+    log "NEEDS_STOCK_REBOOT=1"
+    log "NEEDS_STOCK_REBOOT: /app already mounted; reboot to stock once, then tap Update again"
+    sync 2>/dev/null || true
+    exit 10
 fi
 [ ! -L "$OV" ] && [ ! -L "$REC" ] && [ ! -L "$TARGET" ] &&
     [ ! -L "${OV}_old" ] || { log "FATAL: unexpected symlink"; exit 1; }
@@ -456,10 +463,39 @@ HOOK_LINE='[ ! -x /usr_data/dh_gcs_recovery/boot_recovery.sh ] || /usr_data/dh_g
 GUARD="$REC/boot_recovery.sh"
 [ -s "$RC" ] && /bin/dash -n "$RC" || { log "FATAL: invalid factory startup file"; exit 1; }
 mkdir -p "$REC" && chmod 700 "$REC" || exit 1
-if [ -e "$GUARD" ]; then
-    [ -x "$GUARD" ] && [ ! -L "$GUARD" ] && verify_md5 "$GUARD" "$MD5_RECOVERY_GUARD_SH" ||
-        { log "FATAL: recovery guard differs; dedicated migration required"; exit 1; }
+md5_is() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+        [ "$(md5sum "$1" 2>/dev/null | awk '{print $1}')" = "$2" ]
+}
+if [ -e "$GUARD" ] || [ -L "$GUARD" ]; then
+    [ -x "$GUARD" ] && [ ! -L "$GUARD" ] ||
+        { log "FATAL: recovery guard is not an executable regular file"; exit 1; }
+    if md5_is "$GUARD" "$MD5_RECOVERY_GUARD_SH"; then
+        log "Recovery guard already current"
+    elif md5_is "$GUARD" "$MD5_RECOVERY_GUARD_LEGACY"; then
+        # Explicit reviewed migration from the verified legacy guard. A temp
+        # copy is hash- and syntax-checked and synced before the atomic rename.
+        # rc.sysinit and its factory backup are not changed here.
+        [ ! -e "$GUARD.tmp" ] && [ ! -L "$GUARD.tmp" ] && [ ! -d "$GUARD.tmp" ] ||
+            { log "FATAL: recovery guard temp path occupied"; exit 1; }
+        stage_or_fail cp -f "$OUTBASE/recovery_guard_v1.sh" "$GUARD.tmp"
+        stage_or_fail chmod 755 "$GUARD.tmp"
+        if verify_md5 "$GUARD.tmp" "$MD5_RECOVERY_GUARD_SH" && /bin/dash -n "$GUARD.tmp" &&
+            sync && mv -f "$GUARD.tmp" "$GUARD" && sync &&
+            md5_is "$GUARD" "$MD5_RECOVERY_GUARD_SH"; then
+            log "Recovery guard migrated from verified legacy hash to one-shot capable guard"
+        else
+            rm -f "$GUARD.tmp" 2>/dev/null
+            log "FATAL: recovery guard migration not verified; legacy guard retained"
+            exit 1
+        fi
+    else
+        log "FATAL: recovery guard differs; dedicated migration required"
+        exit 1
+    fi
 else
+    [ ! -e "$GUARD.tmp" ] && [ ! -L "$GUARD.tmp" ] && [ ! -d "$GUARD.tmp" ] ||
+        { log "FATAL: recovery guard temp path occupied"; exit 1; }
     stage_or_fail cp -f "$OUTBASE/recovery_guard_v1.sh" "$GUARD.tmp"
     stage_or_fail chmod 755 "$GUARD.tmp"
     verify_md5 "$GUARD.tmp" "$MD5_RECOVERY_GUARD_SH" && /bin/dash -n "$GUARD.tmp" &&
@@ -612,6 +648,29 @@ EOF_SD_ARTIFACTS
     ) && sync && mv -f "$sd_manifest.tmp" "$sd_manifest" && sync
 }
 
+# Staging happens on stock, so any one-shot stock marker still present (for
+# example one created on PC for a car whose old guard ignored it) is stale.
+retire_once_marker() {
+    ok=1
+    for f in "$OUTBASE/DISABLE_GCS_ONCE" "$OUTBASE/DISABLE_GCS_ONCE.txt" "$OUTBASE/DISABLE_GCS_ONCE.TXT" "$OUTBASE/disable_gcs_once" "$OUTBASE/disable_gcs_once.txt"; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        [ -f "$f" ] && [ ! -L "$f" ] || { ok=0; continue; }
+        n=0
+        d="$f.done.$$"
+        while [ -e "$d" ] || [ -L "$d" ]; do
+            n=$((n + 1))
+            [ "$n" -le 20 ] || { ok=0; d=; break; }
+            d="$f.done.$$.$n"
+        done
+        if [ -n "$d" ] && mv -f "$f" "$d" && sync; then
+            log "Retired stale one-shot marker: ${f##*/} -> ${d##*/}"
+        else
+            ok=0
+        fi
+    done
+    [ "$ok" = 1 ]
+}
+
 # AppUpgrade alone handles SD trigger retirement after waiting for this
 # installer's exit status and current-run staging receipt. Direct bench
 # staging leaves the SD triggers alone; KEEP_INSTALLER retains them too.
@@ -625,6 +684,7 @@ log "STAGED: DH -> G80 2018 GCS v1.2.3; trial pending on next eligible boot."
 log "Restart manually while parked, after checking staging result. No forced reboot."
 log "=========================================="
 sync || exit 1
+retire_once_marker || log "WARNING: stale DISABLE_GCS_ONCE marker could not be retired"
 capture_sd_artifacts || {
     SD_APPUPGRADE_MD5=
     log "WARNING: SD cleanup manifest not committed; preserving installer trigger"

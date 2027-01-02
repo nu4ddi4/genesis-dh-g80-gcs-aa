@@ -127,8 +127,8 @@ def build_verified_package(source: Path, parent: Path, dpi: int | None, *, build
 from dataclasses import dataclass
 import stat
 
-SD_MARKER_NAMES = ("DISABLE_GCS", "UNINSTALL_GCS", "RESET_GCS_WATCHDOG", "GCS_DIAG", "KEEP_INSTALLER")
-SD_CLEARABLE_MARKERS = frozenset(("DISABLE_GCS", "UNINSTALL_GCS", "KEEP_INSTALLER"))
+SD_MARKER_NAMES = ("DISABLE_GCS_ONCE", "DISABLE_GCS", "UNINSTALL_GCS", "RESET_GCS_WATCHDOG", "GCS_DIAG", "KEEP_INSTALLER")
+SD_CLEARABLE_MARKERS = frozenset(("DISABLE_GCS_ONCE", "DISABLE_GCS", "UNINSTALL_GCS", "KEEP_INSTALLER"))
 _SD_MARKER_BYTES = {name: b"DIAG\n" if name == "GCS_DIAG" else b"" for name in SD_MARKER_NAMES}
 
 
@@ -422,6 +422,13 @@ _SD_PRIOR_TEMPLATES = {
     # v27.1.5
     "a277fe6c1ffca13a6043da9a853d8fa32b369b8ae409210c81a7b771814d353d": {
         "AppUpgrade": "371a714c1599c75664f6f01060ba1bd3140781b57a2ca76f0e93499c4a07ad50",
+        "boot_hook_v1.sh": "514a03cd2a185437f95138e3a45f95497f498c62a0716f5be7972397a0254638",
+        "post_boot_v1.sh": "1f6b654eafe7cd656df67e9351c93958c6340d2177496ccabaf0b2ba828dc073",
+        "recovery_guard_v1.sh": "aedb0ab28c85fb95d2342e7e49557d5a78ce8d9504edde2f5f1b59af15cdebc6",
+    },
+    # v27.1.6, v27.1.7 (install progress banner; one-shot flow added after)
+    "ad3b367b67afc3ad845cffc8735de452c5cde0d9c5499e3b64a4e926d622496f": {
+        "AppUpgrade": "0bcc3100eab5a119f23a39922a5d7e30d5c6ff7e355f99178984e51d1eea2ecc",
         "boot_hook_v1.sh": "514a03cd2a185437f95138e3a45f95497f498c62a0716f5be7972397a0254638",
         "post_boot_v1.sh": "1f6b654eafe7cd656df67e9351c93958c6340d2177496ccabaf0b2ba828dc073",
         "recovery_guard_v1.sh": "aedb0ab28c85fb95d2342e7e49557d5a78ce8d9504edde2f5f1b59af15cdebc6",

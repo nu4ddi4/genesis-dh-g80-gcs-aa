@@ -361,6 +361,113 @@ class WizardTests(unittest.TestCase):
         self.assertFalse(failed.next_steps_frame.visible)
         self.assertIn("작업을 멈췄어요", failed.status_var.get())
 
+    def test_disable_once_default_on_only_for_already_patched_update(self):
+        clean = self.snapshot()
+        self.assertFalse(gui.disable_once_default_on(clean))
+        installed = clean._replace(badge=gui.BADGE_INSTALLED)
+        self.assertTrue(gui.disable_once_default_on(installed))
+        temp = clean._replace(badge=gui.BADGE_TEMP_STOCK)
+        self.assertFalse(gui.disable_once_default_on(temp))
+        full = self.snapshot(UNINSTALL_GCS="active")._replace(badge=gui.BADGE_INSTALLED)
+        self.assertFalse(gui.disable_once_default_on(full))
+        active_once = self.snapshot(DISABLE_GCS_ONCE="active")
+        self.assertTrue(gui.disable_once_default_on(active_once))
+
+    def test_installed_update_creates_one_shot_but_not_persistent_disable(self):
+        sd = self.snapshot()._replace(badge=gui.BADGE_INSTALLED)
+        plan = self.plan(sd, flags={"DISABLE_GCS_ONCE": True})
+        self.assertIn(("DISABLE_GCS_ONCE", True), plan.operations)
+        self.assertNotIn(("DISABLE_GCS", True), plan.operations)
+        summary = gui.wizard_summary(plan)
+        self.assertIn(gui.ONE_SHOT_FLOW, summary)
+        self.assertIn("1회성 순정 부팅(자동 소모) (DISABLE_GCS_ONCE)", summary)
+        self.assertIn("임시 순정 모드", gui.MARKER_LABELS["DISABLE_GCS"])
+        self.assertEqual(gui.ONE_SHOT_FLOW,
+                         "1. 카드 꽂고 시동 켜기(1회 순정 부팅, 마커 자동 소모) → 2. 업데이트 누르기 → 3. 시동 껐다 켜기(새 G80 부팅)")
+        self.assertIn(gui.ONE_SHOT_FLOW, gui.wizard_next_steps(plan))
+        self.assertIn("DISABLE_GCS_ONCE", gui.wizard_next_steps(plan))
+        # Unpatched stock SD keeps the existing checklist and never adds the marker on its own.
+        clean_plan = self.plan(self.snapshot())
+        self.assertNotIn(("DISABLE_GCS_ONCE", True), clean_plan.operations)
+        self.assertNotIn(gui.ONE_SHOT_FLOW, gui.wizard_next_steps(clean_plan))
+
+    def test_one_shot_toggle_clear_and_active_marker_keeps_flow(self):
+        sd = self.snapshot(DISABLE_GCS_ONCE="active")._replace(badge=gui.BADGE_INSTALLED)
+        self.assertEqual(self.plan(sd, flags={"DISABLE_GCS_ONCE": False}).operations,
+                         (("DISABLE_GCS_ONCE", False),))
+        self.assertEqual(self.plan(sd, flags={"DISABLE_GCS_ONCE": True}).operations, ())
+        active_plan = self.plan(sd, flags={"DISABLE_GCS_ONCE": True})
+        self.assertIn(gui.ONE_SHOT_FLOW, gui.wizard_summary(active_plan))
+        self.assertIn(gui.ONE_SHOT_FLOW, gui.wizard_next_steps(active_plan))
+        cleared = self.plan(sd, flags={"DISABLE_GCS_ONCE": False})
+        self.assertNotIn(gui.ONE_SHOT_FLOW, gui.wizard_summary(cleared))
+        recovery = self.plan(self.snapshot(), mode="recovery", recovery="DISABLE_GCS",
+                             flags={"DISABLE_GCS_ONCE": True})
+        self.assertNotIn(("DISABLE_GCS_ONCE", True), recovery.operations)
+
+    def test_wizard_app_sets_default_and_advanced_option_toggles_same_marker(self):
+        guarded = self.create_app()
+        guarded._wizard_accept_snapshot(self.snapshot()._replace(badge=gui.BADGE_INSTALLED))
+        self.assertTrue(guarded.disable_once_var.get())
+        self.assertFalse(guarded.flag_vars["KEEP_INSTALLER"].get())
+        self.assertIn("DISABLE_GCS_ONCE", guarded.flag_checks)
+        guarded._wizard_next()
+        guarded.g80_var.set("source")
+        guarded.out_var.set("output")
+        guarded._builder_input_ok = True
+        guarded._wizard_next()
+        self.assertEqual(guarded._wizard_step, 3)
+        self.assertIn(gui.ONE_SHOT_FLOW, guarded.summary_var.get())
+        # The Step 3 advanced options checkbox shares the same variable.
+        guarded.disable_once_var.set(False)
+        guarded._wizard_update_summary()
+        self.assertNotIn(gui.ONE_SHOT_FLOW, guarded.summary_var.get())
+        guarded.disable_once_var.set(True)
+        guarded._wizard_update_summary()
+        self.assertIn(gui.ONE_SHOT_FLOW, guarded.summary_var.get())
+        self.assertIn("1회성 순정 부팅", guarded.flag_checks["DISABLE_GCS_ONCE"].settings["text"])
+
+        clean_app = self.create_app()
+        clean_app._wizard_accept_snapshot(self.snapshot())
+        self.assertFalse(clean_app.disable_once_var.get())
+        # Explicit toggle is still offered (unchecked) for an ordinary install target.
+        self.assertEqual(clean_app.disable_once.settings["state"], "normal")
+        clean_app._wizard_next()
+        clean_app.g80_var.set("source")
+        clean_app.out_var.set("output")
+        clean_app._builder_input_ok = True
+        clean_app._wizard_next()
+        self.assertEqual(clean_app._wizard_step, 3)
+        self.assertNotIn(gui.ONE_SHOT_FLOW, clean_app.summary_var.get())
+        self.assertEqual(clean_app.flag_checks["DISABLE_GCS_ONCE"].settings["state"], "normal")
+        clean_app.disable_once_var.set(True)
+        clean_app._wizard_update_summary()
+        self.assertIn(("DISABLE_GCS_ONCE", True), clean_app._wizard_plan.operations)
+        self.assertIn(gui.ONE_SHOT_FLOW, clean_app.summary_var.get())
+        full_app = self.create_app()
+        full_app._wizard_accept_snapshot(self.snapshot(UNINSTALL_GCS="active"))
+        self.assertFalse(full_app.disable_once_var.get())
+        self.assertEqual(full_app.disable_once.settings["state"], "disabled")
+        temp_app = self.create_app()
+        temp_app._wizard_accept_snapshot(self.snapshot(DISABLE_GCS="active"))
+        self.assertFalse(temp_app.disable_once_var.get())
+        self.assertEqual(temp_app.disable_once.settings["state"], "normal")
+
+    def test_marker_controls_expose_one_shot_and_distinguish_persistent(self):
+        rows = {name: (desc, can_clear) for name, desc, can_clear in gui.SD_MARKER_ROWS}
+        self.assertIn("DISABLE_GCS_ONCE", rows)
+        self.assertTrue(rows["DISABLE_GCS_ONCE"][1])
+        self.assertIn("1회성", rows["DISABLE_GCS_ONCE"][0])
+        self.assertIn("지속형 DISABLE_GCS와 다름", rows["DISABLE_GCS_ONCE"][0])
+        self.assertIn("지속형", rows["DISABLE_GCS"][0])
+        self.assertIn("1회성", gui.MARKER_LABELS["DISABLE_GCS_ONCE"])
+        self.assertNotIn("1회성", gui.MARKER_LABELS["DISABLE_GCS"])
+        once = self.snapshot(DISABLE_GCS_ONCE="active")
+        current, _backup, nxt = gui.wizard_sd_guide(once)
+        self.assertIn("1회성", current)
+        self.assertIn("자동으로 소모", nxt)
+        self.assertIn("1회성", gui.wizard_summary(self.plan(once)))
+
     def test_action_button_labels_follow_the_chosen_work(self):
         app = self.create_app()
         app._wizard_accept_snapshot(self.snapshot())

@@ -106,6 +106,30 @@ retire_reset() {
     fi
     [ "$ok" = 1 ] && ! marker RESET_GCS_WATCHDOG reset_gcs_watchdog
 }
+retire_once() {
+    # Consume the one-shot marker before booting stock so the NEXT boot returns
+    # to G80. Unlike DISABLE_GCS (persistent, never auto-deleted), this marker
+    # is renamed out of the way and synced. Never hide a failed retirement.
+    if [ -z "$ROOT" ]; then
+        mount -n -o remount,rw /navi 2>/dev/null || mount -o remount,rw /navi 2>/dev/null || return 1
+    fi
+    ok=1
+    for f in "$SD/DISABLE_GCS_ONCE" "$SD/DISABLE_GCS_ONCE.txt" "$SD/DISABLE_GCS_ONCE.TXT" "$SD/disable_gcs_once" "$SD/disable_gcs_once.txt"; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        n=0
+        d="$f.done.$$"
+        while [ -e "$d" ] || [ -L "$d" ]; do
+            n=$((n + 1))
+            [ "$n" -le 20 ] || { ok=0; d=; break; }
+            d="$f.done.$$.$n"
+        done
+        [ -n "$d" ] && move "$f" "$d" || ok=0
+    done
+    if [ -z "$ROOT" ]; then
+        mount -n -o remount,ro /navi 2>/dev/null || mount -o remount,ro /navi 2>/dev/null || ok=0
+    fi
+    [ "$ok" = 1 ] && ! marker DISABLE_GCS_ONCE disable_gcs_once
+}
 
 # Only the internal staging manifest may authorize SD artifact quarantine.
 # Never infer ownership from filenames alone; all names are relative basenames
@@ -401,6 +425,14 @@ if marker UNINSTALL_GCS uninstall_gcs; then
 fi
 if marker DISABLE_GCS disable_gcs; then
     log "manual stock boot (no changes)"
+    exit 0
+fi
+if marker DISABLE_GCS_ONCE disable_gcs_once; then
+    if retire_once; then
+        log "one-shot stock boot (marker consumed)"
+    else
+        log "WARNING: one-shot marker could not be retired; staying on stock boot"
+    fi
     exit 0
 fi
 if [ -e "$PENDING" ]; then

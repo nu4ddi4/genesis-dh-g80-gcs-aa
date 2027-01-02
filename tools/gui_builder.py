@@ -40,7 +40,8 @@ APP_TITLE = f"제네시스 DH 안드로이드 오토 설치 도우미 (v{__versi
 GITHUB_ISSUES_URL = "https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/issues/new/choose"
 
 SD_MARKER_ROWS = (
-    ("DISABLE_GCS", "다음 부팅에 GCS를 비활성화하고 임시 순정 부팅을 요청", True),
+    ("DISABLE_GCS_ONCE", "다음 시동에 딱 1회만 순정 부팅하고 마커 자동 소모 (1회성 · 지속형 DISABLE_GCS와 다름)", True),
+    ("DISABLE_GCS", "다음 부팅에 GCS를 비활성화하고 임시 순정 부팅을 요청 (지속형 · 수동 해제 전까지 유지)", True),
     ("UNINSTALL_GCS", "다음 부팅에 순정 시작 파일 복원을 요청 (완전 복원)", True),
     ("RESET_GCS_WATCHDOG", "부팅 실패 카운터 초기화 요청 (1회성)", False),
     ("KEEP_INSTALLER", "검증 성공 뒤에도 설치 트리거를 유지하여 SD 재사용", True),
@@ -60,6 +61,7 @@ DPI_PRESETS: list[tuple[str, int | None]] = [
 ]
 
 MARKER_LABELS = {
+    "DISABLE_GCS_ONCE": "1회성 순정 부팅(자동 소모)",
     "DISABLE_GCS": "임시 순정 모드",
     "UNINSTALL_GCS": "완전 복원",
     "RESET_GCS_WATCHDOG": "부팅 실패 횟수 초기화",
@@ -70,6 +72,9 @@ BADGE_CLEAN = "처음 쓰는 순정 SD"
 BADGE_INSTALLED = "이미 설치 파일이 들어 있어요"
 BADGE_TEMP_STOCK = "임시 순정 모드가 켜져 있어요"
 BADGE_FULL_RESTORE = "완전 복원 요청이 켜져 있어요"
+# In-car flow shown when one-shot stock reboot (DISABLE_GCS_ONCE) is prepared.
+ONE_SHOT_FLOW = ("1. 카드 꽂고 시동 켜기(1회 순정 부팅, 마커 자동 소모) → "
+                 "2. 업데이트 누르기 → 3. 시동 껐다 켜기(새 G80 부팅)")
 
 
 def open_folder(path: Path) -> None:
@@ -487,10 +492,13 @@ class BuilderApp(tk.Tk):
         if name == "UNINSTALL_GCS" and enabled:
             if not messagebox.askyesno("완전 순정 복원 요청", f"대상: {snapshot.root}\n\nUNINSTALL_GCS를 생성하면 다음 차량 부팅 때 순정 시작 파일 복원을 요청합니다. 실차 복원은 여기에서 실행하지 않습니다. 계속할까요?", default=messagebox.NO):
                 return
+        elif name == "DISABLE_GCS_ONCE" and enabled:
+            if not messagebox.askyesno("1회성 순정 부팅 요청", f"대상: {snapshot.root}\n\nDISABLE_GCS_ONCE는 다음 차량 시동 때 딱 1번만 순정 화면으로 켜지고 마커가 자동으로 소모됩니다. 지속형 DISABLE_GCS와 달리 다음 시동부터는 패치 화면으로 돌아갑니다. 계속할까요?", default=messagebox.NO):
+                return
         elif name in ("RESET_GCS_WATCHDOG", "GCS_DIAG") and enabled:
             if not messagebox.askyesno("SD 마커 생성", f"대상: {snapshot.root}\n\n{name} 마커를 생성할까요? 정차 상태에서만 차량을 확인하세요.", default=messagebox.NO):
                 return
-        elif name in ("DISABLE_GCS", "UNINSTALL_GCS") and not enabled:
+        elif name in ("DISABLE_GCS", "DISABLE_GCS_ONCE", "UNINSTALL_GCS") and not enabled:
             if not messagebox.askyesno("순정 부팅/복원 요청 해제", f"대상: {snapshot.root}\n\n{name} 마커를 해제할까요? 다음 차량 부팅 시 해당 순정 요청이 취소됩니다.", default=messagebox.NO):
                 return
         action = f"{name} {'생성' if enabled else '해제'}"
@@ -964,6 +972,8 @@ def wizard_sd_guide(sd: WizardSD) -> tuple[str, str, str]:
         current = "완전 복원 요청이 켜져 있음"
     elif states.get("DISABLE_GCS") == "active":
         current = "임시 순정 모드가 켜져 있음"
+    elif states.get("DISABLE_GCS_ONCE") == "active":
+        current = "1회성 순정 부팅이 예약되어 있음 (다음 시동 1회만)"
     elif sd.badge.startswith("이미 설치"):
         current = "이미 설치 파일이 들어 있음"
     else:
@@ -987,13 +997,41 @@ def wizard_sd_guide(sd: WizardSD) -> tuple[str, str, str]:
         nxt = "이 SD를 차에 꽂고 시동을 켜면 원래 제네시스 화면으로 되돌리는 복원이 시작돼요."
     elif states.get("DISABLE_GCS") == "active":
         nxt = "복구가 끝났다면 '설치 / 업데이트'에서 '복구 모드도 같이 끄기'를 켜고 진행하면 임시 순정 모드를 끌 수 있어요."
+    elif states.get("DISABLE_GCS_ONCE") == "active":
+        nxt = "이 SD를 차에 꽂고 시동을 켜면 딱 1번만 순정 화면으로 켜지고 마커는 자동으로 소모돼요. 그 화면에서 업데이트를 누르면 돼요."
     elif sd.target is not None and sd.badge.startswith("이미 설치"):
-        nxt = "최신 버전으로 업데이트하거나, 문제가 있으면 '복구'를 선택하세요."
+        nxt = "업데이트할 때는 '1회성 순정 부팅(DISABLE_GCS_ONCE)'을 켜 두면 PC를 다시 거치지 않아도 돼요. PC 없이 업데이트하거나, 문제가 있으면 '복구'를 선택하세요."
     elif sd.target is not None:
         nxt = "이대로 다음을 눌러 설치 파일을 이 SD 카드에 바로 준비하세요."
     else:
         nxt = "이 카드에는 설치 파일을 바로 쓰지 않아요. 필요할 때 '복구'로 원래 화면 전환이나 복원을 준비할 수 있어요."
     return current, backup, nxt
+
+
+def disable_once_default_on(sd: WizardSD) -> bool:
+    """One-shot stock reboot is offered ON only for an already-patched SD update.
+
+    Persistent DISABLE_GCS is never default-checked. UNINSTALL_GCS and
+    unpatched/stock cards keep their existing behavior.
+    """
+    states = sd.markers.states if sd.markers else {}
+    if states.get("DISABLE_GCS_ONCE") == "active":
+        return True
+    return bool(sd.badge.startswith(BADGE_INSTALLED)
+                and states.get("UNINSTALL_GCS") != "active")
+
+
+def plan_uses_one_shot(plan: WizardPlan) -> bool:
+    """True when the prepared update will boot stock once through DISABLE_GCS_ONCE."""
+    if plan.mode not in ("install", "existing") or plan.sd is None:
+        return False
+    states = plan.sd.markers.states if plan.sd.markers else {}
+    active = states.get("DISABLE_GCS_ONCE") == "active"
+    if ("DISABLE_GCS_ONCE", False) in plan.operations:
+        active = False
+    if ("DISABLE_GCS_ONCE", True) in plan.operations:
+        active = True
+    return active
 
 
 def wizard_next_steps(plan: WizardPlan) -> str:
@@ -1018,6 +1056,13 @@ def wizard_next_steps(plan: WizardPlan) -> str:
             "2. 시동을 켜면 패치는 그대로 둔 채 원래 제네시스 화면으로 켜져요. 정비소에 보여 줄 때 그대로 쓰면 돼요.",
             "3. 다시 패치 화면으로 돌아가려면 SD 카드를 PC에 꽂고 '설치 / 업데이트'에서 '복구 모드도 같이 끄기'를 켜고 진행하세요.",
             "4. 설정을 끌 때까지는 시동을 켤 때마다 원래 제네시스 화면으로 켜져요.",
+        ))
+    if plan_uses_one_shot(plan):
+        return "\n".join((
+            ONE_SHOT_FLOW,
+            "・ 시동을 켜면 딱 1번만 순정 제네시스 화면으로 켜지고, SD의 1회성 마커(DISABLE_GCS_ONCE)는 자동으로 소모돼요.",
+            "・ 그 순정 화면에서 [설정 → 일반 → SW 정보/업데이트 → 업데이트]를 눌러 설치를 시작하세요.",
+            "・ 설치가 끝나면 차를 세운 상태에서 시동을 껐다 켜면 새 G80 화면으로 켜져요.",
         ))
     return "\n".join((
         "1. 차를 안전한 곳에 세우고 시동을 끈 뒤, 준비한 SD 카드를 차량 내비게이션 SD 슬롯에 꽂아요.",
@@ -1048,6 +1093,12 @@ def wizard_marker_operations(sd: WizardSD, mode: str, recovery: str,
         if clear_recovery:
             ops.extend((name, False) for name in ("DISABLE_GCS", "UNINSTALL_GCS")
                        if states.get(name) == "active")
+        once_selected = bool(flags.get("DISABLE_GCS_ONCE", False))
+        once_active = states.get("DISABLE_GCS_ONCE") == "active"
+        if once_selected and not once_active:
+            ops.append(("DISABLE_GCS_ONCE", True))
+        elif once_active and not once_selected:
+            ops.append(("DISABLE_GCS_ONCE", False))
     else:
         raise ValueError("할 일을 선택해 주세요.")
     for name in ("KEEP_INSTALLER", "RESET_GCS_WATCHDOG", "GCS_DIAG"):
@@ -1167,8 +1218,10 @@ def wizard_summary(plan: WizardPlan) -> str:
     lines += ["켜질 옵션: " + (", ".join(on) or "없음"),
               "꺼질 옵션: " + (", ".join(off) or "없음"),
               "지도·순정 파일은 그대로 두고, SD 카드를 포맷하지 않아요."]
+    if plan_uses_one_shot(plan):
+        lines.append("차에서 할 순서: " + ONE_SHOT_FLOW)
     if plan.mode in ("install", "existing") and sd.markers:
-        retained = [n for n in ("DISABLE_GCS", "UNINSTALL_GCS")
+        retained = [n for n in ("DISABLE_GCS_ONCE", "DISABLE_GCS", "UNINSTALL_GCS")
                     if sd.markers.states.get(n) == "active" and (n, False) not in plan.operations]
         if retained:
             lines.append("참고: 켜져 있는 " + ", ".join(f"{MARKER_LABELS.get(n, n)} ({n})" for n in retained)
@@ -1195,6 +1248,7 @@ class WizardApp(BuilderApp):
         self.mode_var = tk.StringVar(value="install")
         self.recovery_var = tk.StringVar(value="DISABLE_GCS")
         self.clear_recovery_var = tk.BooleanVar(value=False)
+        self.disable_once_var = tk.BooleanVar(value=False)
         self.flag_vars = {name: tk.BooleanVar(value=False) for name in ("KEEP_INSTALLER", "RESET_GCS_WATCHDOG", "GCS_DIAG")}
         self.badge_var = tk.StringVar(value="SD 카드를 찾는 중…")
         self.summary_var = tk.StringVar()
@@ -1335,6 +1389,11 @@ class WizardApp(BuilderApp):
             text="설치하면서 켜져 있던 복구 모드도 같이 끄기 (보통 켜 두면 좋아요)",
             variable=self.clear_recovery_var)
         self.clear_recovery.pack(anchor="w", pady=(10, 0))
+        # One-shot stock reboot: distinct from persistent DISABLE_GCS.
+        self.disable_once = ttk.Checkbutton(self.install_panel,
+            text="다음 시동에 딱 1번만 순정 부팅 준비 (1회성 DISABLE_GCS_ONCE · 자동 소모) — 이미 설치된 SD는 기본 켜짐",
+            variable=self.disable_once_var, command=self._wizard_update_summary)
+        self.disable_once.pack(anchor="w", pady=(4, 0))
         self.existing_panel = ttk.Frame(self.install_panel)
         ttk.Label(self.existing_panel, text="이미 만들어 둔 설치 파일 폴더 (SD 카드에 넣기 전에 전체를 다시 검사해요)").pack(anchor="w")
         existing_row = ttk.Frame(self.existing_panel)
@@ -1373,12 +1432,14 @@ class WizardApp(BuilderApp):
         self.advanced = ttk.LabelFrame(page, text="추가 옵션 (잘 모르면 그대로 두셔도 됩니다)", padding=10)
         self.flag_checks = {}
         descriptions = {
+            "DISABLE_GCS_ONCE": "1회성 순정 부팅 마커 만들기 (DISABLE_GCS_ONCE) — 다음 시동에 딱 1번만 순정 부팅하고 마커가 자동 소모돼요. 지속형 DISABLE_GCS와는 달라요.",
             "KEEP_INSTALLER": "설치 끝난 뒤에도 SD에 설치 파일 남겨 두기 — 보통은 한 번 설치하면 자동으로 정리돼요. 여러 번 테스트할 때만 켜세요.",
             "RESET_GCS_WATCHDOG": "연속 오류로 안 켜질 때 실패 횟수 초기화하기 — 부팅 오류가 반복돼 패치가 자동으로 멈췄을 때 한 번만 풀어 줘요.",
             "GCS_DIAG": "문제 원인 파악용 진단 기록 남기기 — 오류가 생겼을 때 분석할 수 있게 기록 파일을 같이 저장해요.",
         }
         for name, description in descriptions.items():
-            checkbox = ttk.Checkbutton(self.advanced, text=description, variable=self.flag_vars[name], command=self._wizard_update_summary)
+            var = self.disable_once_var if name == "DISABLE_GCS_ONCE" else self.flag_vars[name]
+            checkbox = ttk.Checkbutton(self.advanced, text=description, variable=var, command=self._wizard_update_summary)
             checkbox.pack(anchor="w", pady=2)
             self.flag_checks[name] = checkbox
         ttk.Label(self.advanced, text="이미 켜져 있는 진단·초기화 기록은 자동으로 끄지 않아요.", foreground="#555555", wraplength=720).pack(anchor="w", pady=(4, 0))
@@ -1480,6 +1541,18 @@ class WizardApp(BuilderApp):
     def _wizard_idle(self):
         return not (self._running or self._sd_busy)
 
+    def _disable_once_offered(self):
+        sd = self._wizard_sd
+        if sd is None or sd.markers is None or not sd.writable or sd.target is None:
+            return False
+        states = sd.markers.states
+        if "blocked" in states.values():
+            return False
+        # Explicit toggle/create/clear is available for any writable patched
+        # install target; only the *default ON* is limited to already-patched
+        # SD updates without UNINSTALL_GCS.
+        return states.get("UNINSTALL_GCS") != "active" or states.get("DISABLE_GCS_ONCE") == "active"
+
     def _wizard_can_install(self):
         sd = self._wizard_sd
         return bool(sd and sd.writable and sd.target and not (sd.markers and "blocked" in sd.markers.states.values()))
@@ -1508,11 +1581,15 @@ class WizardApp(BuilderApp):
         self.dpi_combo.configure(state="readonly" if idle else "disabled")
         self._toggle_custom_dpi()
         self.clear_recovery.configure(state="normal" if idle and recovery else "disabled")
+        self.disable_once.configure(state="normal" if idle and install and not self._pc_only and self._disable_once_offered() else "disabled")
         for control in (self.disable_radio, self.uninstall_radio):
             control.configure(state="normal" if idle and recovery else "disabled")
         states = self._wizard_sd.markers.states if self._wizard_sd and self._wizard_sd.markers else {}
         for name, control in self.flag_checks.items():
-            editable = idle and (install or recovery) and not (name != "KEEP_INSTALLER" and states.get(name) == "active")
+            if name == "DISABLE_GCS_ONCE":
+                editable = idle and install and not self._pc_only and self._disable_once_offered()
+            else:
+                editable = idle and (install or recovery) and not (name != "KEEP_INSTALLER" and states.get(name) == "active")
             control.configure(state="normal" if editable else "disabled")
         for btn in (self.check_btn, self.logs_btn):
             btn.configure(state="normal" if idle and self._wizard_sd is not None else "disabled")
@@ -1641,6 +1718,7 @@ class WizardApp(BuilderApp):
         self.clear_recovery_var.set(False)
         for name, var in self.flag_vars.items():
             var.set(states.get(name) == "active")
+        self.disable_once_var.set(disable_once_default_on(sd))
         self._sync_direct_write_controls()
 
     def _wizard_plan_from_inputs(self):
@@ -1656,7 +1734,9 @@ class WizardApp(BuilderApp):
         if mode == "install" and not existing and not self._builder_input_ok:
             raise ValueError("공식 G80 펌웨어 폴더와 PC 저장 폴더를 다시 확인해 주세요.")
         recovery = self.recovery_var.get()
-        ops = wizard_marker_operations(sd, mode, recovery, {n: v.get() for n, v in self.flag_vars.items()}, self.clear_recovery_var.get())
+        flags = {n: v.get() for n, v in self.flag_vars.items()}
+        flags["DISABLE_GCS_ONCE"] = self.disable_once_var.get()
+        ops = wizard_marker_operations(sd, mode, recovery, flags, self.clear_recovery_var.get())
         if existing:
             source = self.existing_path_var.get().strip()
             if not source:

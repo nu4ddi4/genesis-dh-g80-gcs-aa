@@ -563,7 +563,8 @@ def render_install_scripts(
         "3. Wait for verified staging; restart manually while parked. Remove DISABLE_GCS only after checking the result.\n"
         "\n"
         "Emergency recovery (empty file on SD card root):\n"
-        "  - DISABLE_GCS   : Temporarily boot pure stock DH\n"
+        "  - DISABLE_GCS   : Temporarily boot pure stock DH (persistent until removed)\n"
+        "  - DISABLE_GCS_ONCE : Boot pure stock once; marker consumed automatically\n"
         "  - UNINSTALL_GCS : Restore factory startup; keep recovery evidence\n"
         "  - GCS_DIAG      : Save cold-boot diagnostic snapshot to proj_logs/\n",
         encoding="utf-8",
