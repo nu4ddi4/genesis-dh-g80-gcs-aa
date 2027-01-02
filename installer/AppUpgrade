@@ -10,6 +10,7 @@ if ! mkdir /tmp/dh_proj_entry.lock 2>/dev/null; then
     exit 0
 fi
 
+trap 'rmdir /tmp/dh_proj_entry.lock 2>/dev/null || true' 0
 OUTBASE=""
 for d in /navi /media/front_usb/* /rw_data/media/front_usb/* /media/rear_usb/* /rw_data/media/rear_usb/* /mnt/*; do
     if [ -f "$d/g80_overlay.tar" ]; then
@@ -53,9 +54,8 @@ fi
     echo "MODE=$MODE PID=$$ OUTBASE=$OUTBASE SRC=$RUNNER_SRC ARGS=$@"
 } > "$LOGDIR/00_entry.log" 2>&1
 
-cp -f "$RUNNER_SRC" /tmp/dh_active_runner.sh
-chmod 755 /tmp/dh_active_runner.sh
-sync
+cp -f "$RUNNER_SRC" /tmp/dh_active_runner.sh &&
+    chmod 755 /tmp/dh_active_runner.sh && sync || exit 1
 
 if command -v setsid >/dev/null 2>&1; then
     setsid /bin/sh /tmp/dh_active_runner.sh "$OUTBASE" </dev/null >"$RUNNER_LOG" 2>&1 &
@@ -69,22 +69,21 @@ RUN_PID=$!
 # pause (20s) instead of keeping the stock update screen frozen for the full 600s.
 if [ "$MODE" = "install_v1" ]; then
     WAITED=0
-    RUN_RC=0
-    while [ "$WAITED" -lt 600 ]; do
-        if ! kill -0 "$RUN_PID" 2>/dev/null; then
-            wait "$RUN_PID"
-            RUN_RC=$?
-            break
-        fi
+    while kill -0 "$RUN_PID" 2>/dev/null; do
         sleep 5
         WAITED=$((WAITED + 5))
+        if [ "$WAITED" -eq 600 ]; then
+            echo "=== installer still active after 600s; holding for safe completion ===" >> "$LOGDIR/00_entry.log" 2>&1
+        fi
     done
-    if [ "$RUN_RC" -ne 0 ] && [ "$RUN_RC" -ne 127 ]; then
-        echo "=== install_gcs_v1 FAILED (rc=$RUN_RC) after ${WAITED}s; short 20s wait before release ===" >> "$LOGDIR/00_entry.log" 2>&1
+    wait "$RUN_PID"
+    RUN_RC=$?
+    if [ "$RUN_RC" -ne 0 ]; then
+        echo "=== install failed (rc=$RUN_RC); short 20s wait ===" >> "$LOGDIR/00_entry.log" 2>&1
         sleep 20
-    else
-        # Still running, exited cleanly (installer reboots itself), or wait status unknown
-        sleep 600
+    elif [ "$WAITED" -lt 600 ]; then
+        # Keep the original total hold budget, not another 600 seconds.
+        sleep $((600 - WAITED))
     fi
 else
     sleep 300

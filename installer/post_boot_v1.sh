@@ -353,26 +353,37 @@ boost_prio
 sleep 15
 boost_prio
 
-UISH_PID=$(pidof UIStateManagerDaemon 2>/dev/null)
-WM_PID=$(pidof dhavn_wm 2>/dev/null)
-# The /app/bin/AppProjection path is only a tiny /bin/sh wrapper that exec's .real/AppProjection.
-# Confirm the pid's real executable is .real/AppProjection so a lingering wrapper shell can never
-# satisfy this check by name alone; if readlink is unavailable, accept the pidof match as-is.
-AP_PID=""
-for p in $(pidof AppProjection 2>/dev/null); do
-    ap_exe=$(readlink "/proc/$p/exe" 2>/dev/null || true)
-    case "$ap_exe" in
-        *.real/AppProjection) AP_PID="$p"; break ;;
-        '') AP_PID="$p"; break ;;
-    esac
-done
-if [ -n "$UISH_PID" ] && [ -n "$WM_PID" ] && [ -n "$AP_PID" ]; then
-    echo "0" > "$OV/.boot_fail_count" 2>/dev/null || true
-    sync
-    echo "OK $(date) UISH=$UISH_PID WM=$WM_PID AP=$AP_PID" > /tmp/dh_gcs_v1_boot_ok 2>/dev/null || true
-    klog "Boot health OK (UISH=$UISH_PID WM=$WM_PID AP=$AP_PID); watchdog counter reset to 0."
+# Two matching observations, not just one PID snapshot. This is an automatic
+# process-health gate (not proof that the display, camera or vehicle are safe).
+health_pids() {
+    u=$(pidof UIStateManagerDaemon 2>/dev/null) || return 1
+    w=$(pidof dhavn_wm 2>/dev/null) || return 1
+    ap=""
+    for p in $(pidof AppProjection 2>/dev/null); do
+        case "$(readlink "/proc/$p/exe" 2>/dev/null)" in
+            */.real/AppProjection) ap="$p"; break ;;
+        esac
+    done
+    [ -n "$u" ] && [ -n "$w" ] && [ -n "$ap" ] || return 1
+    printf '%s:%s:%s\n' "$u" "$w" "$ap"
+}
+pids1=$(health_pids) || pids1=""
+sleep 5
+pids2=$(health_pids) || pids2=""
+if [ -n "$pids1" ] && [ "$pids1" = "$pids2" ]; then
+    if printf '%s\n' 0 > "$OV/.boot_fail_count.tmp" && sync &&
+        mv -f "$OV/.boot_fail_count.tmp" "$OV/.boot_fail_count" && sync; then
+        if [ -f /usr_data/dh_gcs_recovery/pending ]; then
+            /bin/sh /usr_data/dh_gcs_recovery/boot_recovery.sh confirm ||
+                { klog "Trial confirmation failed; previous generation retained"; exit 1; }
+        fi
+        printf '%s\n' "OK $(date) $pids2" > /tmp/dh_gcs_v1_boot_ok 2>/dev/null || true
+        klog "Stable process health; watchdog reset."
+    else
+        klog "Watchdog reset failed; trial not confirmed."
+    fi
 else
-    klog "WARNING: UISH=[$UISH_PID] WM=[$WM_PID] AP=[$AP_PID] not alive at +35s; watchdog counter kept."
+    klog "Process health not established; trial not confirmed."
 fi
 
 # 5. Optional Diagnostic Snapshot + Live Driving Backup ONLY when user explicitly places GCS_DIAG marker on SD card
@@ -424,50 +435,8 @@ if has_diag_marker; then
         mount -n -o remount,ro /navi 2>/dev/null || mount -o remount,ro /navi 2>/dev/null || true
     fi
 
-    # 5b. Background live driving log flush (every 30s, max 20 min, ONLY while GCS_DIAG exists; remounts ro after each flush)
-    if [ ! -f /tmp/dh_live_diag.pid ] || ! kill -0 $(cat /tmp/dh_live_diag.pid 2>/dev/null) 2>/dev/null; then
-        (
-            echo $$ > /tmp/dh_live_diag.pid
-            LAST_SIG=""
-            ITER=0
-            while [ "$ITER" -lt 40 ]; do
-                sleep 30
-                ITER=$((ITER + 1))
-                has_diag_marker || break
-                B_SZ=$(wc -c < /tmp/aa_hud_bridge.log 2>/dev/null || echo 0)
-                G_SZ=$(wc -c < /tmp/navi_tbt_guard.log 2>/dev/null || echo 0)
-                CUR_SIG="${B_SZ}:${G_SZ}"
-                if [ "$CUR_SIG" = "$LAST_SIG" ] && [ $((ITER % 4)) -ne 0 ]; then
-                    continue
-                fi
-                if mount -n -o remount,rw /navi 2>/dev/null || mount -o remount,rw /navi 2>/dev/null; then
-                    LD="/navi/proj_logs/live_diag"
-                    mkdir -p "$LD" 2>/dev/null || true
-                    tail -c 262144 /tmp/aa_hud_bridge.log > "$LD/aa_hud_bridge.log" 2>/dev/null || true
-                    tail -c 131072 /tmp/navi_tbt_guard.log > "$LD/navi_tbt_guard.log" 2>/dev/null || true
-                    tail -c 32768 /tmp/dh_aa_vol_sync.log > "$LD/aa_vol_sync.log" 2>/dev/null || true
-                    dmesg 2>/dev/null | tail -n 150 > "$LD/dmesg_tail.txt" 2>/dev/null || true
-                    dmesg 2>/dev/null | grep -E "DH-AVN|AppNavi|signal 11|mmcblk|usb|iAP2|FAT|EXT4" | tail -n 120 > "$LD/dmesg_key.txt" 2>/dev/null || true
-                    grep -E "AppProjection|UIState|AppNavi|Audio|Projection|iAP2|dhavn_wm|ALSA|alsa|AA_DPI" /log_data/log/log.log 2>/dev/null | tail -n 300 > "$LD/system_filtered.log" 2>/dev/null || true
-                    grep -E "AppProjection|UIStateManagerDaemon|iAP2Service|AppHomeMenu|AppSettings|dhavn_wm|ALSA|alsa|AA_DPI|CheckUpgrade" /log_data/log/log.log 2>/dev/null | grep -v "AppNavi\[" | tail -n 400 > "$LD/proj_uish.log" 2>/dev/null || true
-                    {
-                        echo "Date: $(date) (tick=$ITER/40)"
-                        echo "aa_nav_active: $(cat /tmp/aa_nav_active 2>/dev/null)"
-                        echo "oem_searching: $(cat /tmp/oem_searching 2>/dev/null)"
-                        echo ".dh_pm: $(cat /tmp/.dh_pm 2>/dev/null)"
-                        echo "SD /navi/AA_DPI.txt: $(cat /navi/AA_DPI.txt 2>/dev/null || echo '(none)')"
-                        echo "Persisted $OV/aa_dpi.conf: $(cat "$OV/aa_dpi.conf" 2>/dev/null || echo '(none)')"
-                        echo "--- ps ---"
-                        ps -eo pid,ni,pcpu,pmem,comm | grep -E "UIState|AppNavi|Project|iAP2|dhavn_wm|AppHome|AppSet|AppStand|AppCam|micom|aplay|mdnsd" | grep -v grep
-                    } > "$LD/state.txt" 2>/dev/null || true
-                    sync
-                    mount -n -o remount,ro /navi 2>/dev/null || mount -o remount,ro /navi 2>/dev/null || true
-                    LAST_SIG="$CUR_SIG"
-                fi
-            done
-            rm -f /tmp/dh_live_diag.pid 2>/dev/null || true
-        ) </dev/null >/dev/null 2>&1 &
-    fi
+    # Keep runtime logs on the head unit; no periodic SD writes. The
+    # explicitly requested boot snapshot above is retained for diagnosis.
 fi
 
 exit 0

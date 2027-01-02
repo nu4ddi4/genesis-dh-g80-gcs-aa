@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simulation: builder render_install_scripts() + 22-payload MD5 parsing for both builders."""
+"""Simulation: builder render_install_scripts() + 23-payload MD5 parsing for both builders."""
 import hashlib
 import re
 import sys
@@ -61,7 +61,7 @@ for label, render in (
             if want.startswith("$"):
                 want = vars_map[want[1:]]
             checks.append((fname, want))
-        check(f"{label}: exactly 22 Step-1 verify_md5 checks", len(checks) == len(dict(checks)) == 22, f"got {len(checks)}")
+        check(f"{label}: exactly 23 Step-1 verify_md5 checks", len(checks) == len(dict(checks)) == 23, f"got {len(checks)}")
         hook_md5 = md5(out / "boot_hook_v1.sh")
         post_md5 = md5(out / "post_boot_v1.sh")
         check(f"{label}: MD5_BOOT_HOOK_SH matches rendered boot_hook_v1.sh",
@@ -70,7 +70,9 @@ for label, render in (
         check(f"{label}: MD5_POST_BOOT_SH matches rendered post_boot_v1.sh",
               vars_map.get("MD5_POST_BOOT_SH") == post_md5 == md5(REPO / "installer" / "post_boot_v1.sh"),
               f"{vars_map.get('MD5_POST_BOOT_SH')} vs {post_md5}")
-        last_two = dict(checks[-2:])
+        last_two = dict(checks[-3:])
+        guard_md5 = md5(out / "recovery_guard_v1.sh")
+        check(f"{label}: independent guard hash", vars_map.get("MD5_RECOVERY_GUARD_SH") == guard_md5 == last_two.get("recovery_guard_v1.sh"))
         check(f"{label}: hook entries resolved inside checks",
               last_two.get("boot_hook_v1.sh") == hook_md5 and last_two.get("post_boot_v1.sh") == post_md5,
               str(checks[-2:]))
