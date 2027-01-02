@@ -1968,6 +1968,12 @@ class WizardApp(BuilderApp):
         return True
 
 
+def _create_app():
+    """Create the active wizard window (modern CustomTkinter UI)."""
+    from modern_ui import ModernWizardApp
+    return ModernWizardApp()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     # Browser-only releases have no executable replacement mode. Older clients
@@ -1976,7 +1982,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if getattr(sys, "frozen", False) and Path(sys.executable).name.lower().endswith(".helper.exe"):
         return 2
-    app = WizardApp()
+    app = _create_app()
     app.mainloop()
     return 0
 
