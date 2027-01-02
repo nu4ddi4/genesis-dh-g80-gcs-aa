@@ -30,6 +30,7 @@ KNOWN_PROJ_LOGS = [
 
 KNOWN_MARKERS = [
     "INSTALL_GCS_V1",
+    "INSTALL_GCS_V1.done",
     "DISABLE_GCS_ONCE",
     "DISABLE_GCS",
     "DISABLE_GCS.done",
@@ -37,6 +38,9 @@ KNOWN_MARKERS = [
     "UNINSTALL_GCS.done",
     "UNINSTALL_GCS_DONE.txt",
     "GCS_DIAG",
+    "GCS_DIAG.txt",
+    "DISABLE_GCS.txt",
+    "KEEP_INSTALLER",
     "RESET_GCS_WATCHDOG",
     "AA_DPI.txt",
 ]
@@ -148,16 +152,48 @@ def check_sd_card(sd_dir: Path) -> tuple[bool, list[str]]:
         ok = False
         lines.append("[FAIL] LIB/LIBIENGINE1.so 없음 — 내비게이션이 실행되지 않습니다.")
 
-    # 4. Patch markers status (informational)
-    present_markers = []
-    for mk in ("INSTALL_GCS_V1", "AppUpgrade", "DISABLE_GCS_ONCE", "DISABLE_GCS", "DISABLE_GCS.txt", "GCS_DIAG", "GCS_DIAG.txt", "AA_DPI.txt"):
-        found = _find_case_insensitive_file(sd_dir, mk)
-        if found is not None and found.name not in present_markers:
-            present_markers.append(found.name)
-    if present_markers:
-        lines.append(f"[INFO] 감지된 패치/마커 파일: {', '.join(present_markers)}")
+    # 4. SD artifacts only: retired triggers are normal after successful staging.
+    # This read-only check cannot establish the actual vehicle boot/install state.
+    names = ("INSTALL_GCS_V1", "INSTALL_GCS_V1.done",
+             "AppUpgrade.installed", "install_gcs_v1.sh",
+             "recovery_guard_v1.sh", "g80_overlay.tar",
+             "libaa_hud_bridge.so", "libnavi_tbt_guard.so")
+    artifacts = [p.name for name in names
+                 if (p := _find_case_insensitive_file(sd_dir, name)) is not None]
+    appupgrade = _find_case_insensitive_file(sd_dir, "AppUpgrade")
+    if appupgrade is not None:
+        # A factory AppUpgrade binary is not evidence of a patched SD.
+        try:
+            with appupgrade.open("rb") as inp:
+                header = inp.read(8192)
+            if (header.startswith(b"#!/bin/sh")
+                    and b"Genesis DH DIS 2.0 Dual-Mode Entry" in header):
+                artifacts.append(appupgrade.name)
+        except OSError:
+            lines.append("[WARN] AppUpgrade 파일 종류를 확인하지 못했습니다.")
+    found = {name.lower() for name in artifacts}
+    if artifacts:
+        lines.append(f"[INFO] 감지된 패치 파일: {', '.join(artifacts)}")
+        active = found & {"install_gcs_v1", "appupgrade"}
+        retired = found & {"install_gcs_v1.done", "appupgrade.installed"}
+        if len(retired) == 2 and not active:
+            lines.append("[INFO] 설치 트리거 비활성화됨 (.done / .installed) — "
+                         "설치 파일은 SD에 남아 있습니다. 실제 차량 적용 여부는 별도 확인하세요.")
+        elif len(active) == 2 and not retired:
+            lines.append("[INFO] 활성 설치 트리거 감지 — SD 설치 요청 준비 상태입니다.")
+        elif active or retired:
+            lines.append("[WARN] 설치 트리거가 일부만 있거나 활성/비활성 파일이 섞여 있습니다. "
+                         "SD 상태를 확인하세요.")
+        else:
+            lines.append("[INFO] 패치 관련 파일이 있지만 설치 트리거는 확인되지 않았습니다.")
     else:
-        lines.append("[INFO] 패치 파일 미감지 (순정 SD 카드 상태)")
+        lines.append("[INFO] 패치 파일 미감지 (SD 파일만 기준; 차량 상태는 확인할 수 없음)")
+
+    markers = [p.name for name in KNOWN_MARKERS
+               if name not in ("INSTALL_GCS_V1", "INSTALL_GCS_V1.done")
+               if (p := _find_case_insensitive_file(sd_dir, name)) is not None]
+    if markers:
+        lines.append(f"[INFO] 감지된 설정/복구 마커: {', '.join(markers)}")
 
     return ok, lines
 
@@ -211,7 +247,8 @@ def _build_sd_summary(sd_dir: Path) -> str:
     for p in sorted(sd_dir.iterdir(), key=lambda x: x.name.lower()):
         if not p.is_file():
             continue
-        if p.suffix.lower() in (".so", ".sh") or p.name in ("AppUpgrade", "g80_18_upgrade.xml"):
+        if p.suffix.lower() in (".so", ".sh") or p.name.lower() in ("appupgrade", "appupgrade.installed",
+                                                      "appupgrade.stock.bak", "g80_18_upgrade.xml"):
             lines.append(f"  {p.stat().st_size:10d}  {p.name}")
     return "\n".join(lines) + "\n"
 
