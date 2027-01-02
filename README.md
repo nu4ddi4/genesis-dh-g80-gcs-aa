@@ -81,9 +81,13 @@ genesis-dh-g80-gcs-aa/
 4. PC 저장 위치를 선택하고 DPI(기본값 190 권장)를 설정한 뒤 **[SD 카드 패키지 생성]**을 클릭합니다.
 5. 23/23 MD5 검증이 끝나면 날짜가 포함된 새 완성 폴더를 엽니다. 이전 결과는 덮어쓰지 않으며 오류가 발생하면 완성본으로 저장하지 않습니다.
 
+**지도 SD에 복사할 때:** 기존 순정 AppUpgrade가 있으면 먼저 AppUpgrade.stock.bak으로 복사해 보존하고 기존 백업을 덮어쓰지 마세요. MAP/DATA 없는 전용 업데이트 SD 또는 KEEP_INSTALLER 마커가 있는 SD는 설치 트리거를 재사용합니다.
+
 **개발판 주의:** 이 경로는 PC 패키지 준비 전용입니다. 실차 설치·복구 승인이 아니며 순정 SD와 공식 다운로드를 별도로 보존하세요. 빌드 중에는 입력 변경을 막고, 창 닫기는 확인합니다(기본값은 계속 기다리기). 검증 후 이동이 실패하면 보존 경로를 안내합니다. 기존 SD 점검과 로그 수집 기능은 유지됩니다.
 
-포크 자체 버전은 CalVer YY.M.N (현재 개발판 27.1.1), upstream 기준은 emrdole-kr v1.2.3으로 별도 표기합니다. 온라인 업데이트 개발판은 [동의 기반 업데이트 안내](docs/BUILDER_ONLINE_UPDATE.md)를 확인하세요. Windows 실제 EXE 교체 시험은 아직 수행하지 않았으며, 릴리스 발행 및 차량 검증과 별개입니다.
+포크 자체 버전은 CalVer YY.M.N (현재 개발판 27.1.2), upstream 기준은 emrdole-kr v1.2.3으로 별도 표기합니다. 온라인 업데이트 개발판은 [동의 기반 업데이트 안내](docs/BUILDER_ONLINE_UPDATE.md)를 확인하세요.
+
+**SD 마커 관리:** 빌더의 별도 탭에서 차량용 SD 최상위를 선택하면 마커 상태를 표시합니다. Windows의 이동식 FAT32 루트 중 확인된 DH 지도/설치 패키지 카드만 변경할 수 있습니다. DISABLE_GCS·UNINSTALL_GCS·KEEP_INSTALLER는 생성/해제, RESET_GCS_WATCHDOG·GCS_DIAG는 생성합니다. 완전 복원 요청은 기본값 아니오인 확인창을 요구하며 실제 차량 복원은 PC에서 실행하지 않습니다. SD가 바뀌거나 파일이 불명확하면 변경을 거부합니다. **루트 변경 버튼은 실제 차량용 SD만 대상으로 사용하세요.** Windows 실제 EXE 교체 시험은 아직 수행하지 않았으며, 릴리스 발행 및 차량 검증과 별개입니다.
 
 *(Python 소스에서 직접 실행하려면 `pip install cryptography` 후 `python tools/gui_builder.py` 또는 `python tools/build_sd_native.py --g80-dir <경로> --bridge-dir <브릿지폴더> --aa-dpi 190`을 실행하세요.)*
 
@@ -103,7 +107,7 @@ sudo apt install -y libdbus-1-3:i386
 2. `HU/images/NP/rootfs.img`를 복호화해 필요한 파일만 직접 추출(네이티브 빌더는 3.2 GB 임시 파일 0개)
 3. 선언형 패치(`patches/binary_patches.json`, `patches/asound_patch.json`) 적용 및 **15/15 비트-정확 MD5 검증**
 4. 오픈소스 `libaa_hud_bridge.so`, `libnavi_tbt_guard.so` 스테이징/빌드(엄격한 32비트 ABI 게이트 + 단위/실제 D-Bus 테스트)
-5. 결정론적(deterministic) tar 패키지 생성, `install_gcs_v1.sh`의 빌드 종속 MD5 8개 자동 갱신, `AA_DPI.txt` 생성, **23/23 전체 MD5 검증**
+5. 결정론적(deterministic) tar 패키지 생성, `install_gcs_v1.sh`의 빌드 종속 MD5 9개 자동 갱신, `AA_DPI.txt` 생성, **23/23 전체 MD5 검증**
 
 ---
 

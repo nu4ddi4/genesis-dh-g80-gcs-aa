@@ -73,6 +73,8 @@ for label, render in (
         last_two = dict(checks[-3:])
         guard_md5 = md5(out / "recovery_guard_v1.sh")
         check(f"{label}: independent guard hash", vars_map.get("MD5_RECOVERY_GUARD_SH") == guard_md5 == last_two.get("recovery_guard_v1.sh"))
+        check(f"{label}: packaged AppUpgrade identity pin",
+              vars_map.get("MD5_APPUPGRADE_SH") == md5(out / "AppUpgrade"))
         check(f"{label}: hook entries resolved inside checks",
               last_two.get("boot_hook_v1.sh") == hook_md5 and last_two.get("post_boot_v1.sh") == post_md5,
               str(checks[-2:]))

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Genesis DH DIS 2.0 Dual-Mode Entry (v1.1 Reusable Installer + Live Dev Runner)
+# Genesis DH DIS 2.0 Dual-Mode Entry (single-use installer by default + live dev runner)
 # - If INSTALL_GCS_V1 marker is present on SD/USB -> runs install_gcs_v1.sh
 # - Otherwise -> runs dh_proj_runner.sh (100% compatible with live dev branch!)
 
@@ -10,8 +10,65 @@ if ! mkdir /tmp/dh_proj_entry.lock 2>/dev/null; then
     exit 0
 fi
 
-trap 'rmdir /tmp/dh_proj_entry.lock 2>/dev/null || true' 0
+SD_RESTORE_RO=0
 OUTBASE=""
+
+# SD mount ownership: never remount an already-writable or unknown path.
+# Match the exact mountpoint, not a similarly named device or parent FS.
+sd_mount_mode() {
+    SD_MOUNT_PATH="$OUTBASE" awk '
+        {
+            mp=$2
+            gsub(/\\040/, " ", mp)
+            if (mp != ENVIRON["SD_MOUNT_PATH"]) next
+            found++
+            n=split($4, opts, ",")
+            for (i=1; i<=n; i++) {
+                if (opts[i]=="ro" || opts[i]=="rw") {
+                    if (mode!="") bad=1
+                    mode=opts[i]
+                }
+            }
+        }
+        END {
+            if (found==1 && !bad && (mode=="ro" || mode=="rw")) print mode
+            else exit 1
+        }
+    ' /proc/mounts
+}
+
+sd_remount() {
+    ( mount -n -o "remount,$1" "$OUTBASE" 2>/dev/null ||
+      mount -o "remount,$1" "$OUTBASE" 2>/dev/null ) &&
+        [ "$(sd_mount_mode)" = "$1" ]
+}
+
+sd_restore_ro() {
+    [ "$SD_RESTORE_RO" = 1 ] || return 0
+    sd_sync_ok=0
+    sync || sd_sync_ok=1
+    sd_current_mode=$(sd_mount_mode) || {
+        echo "WARNING: SD mountpoint no longer verified: $OUTBASE" >&2
+        return 1
+    }
+    if [ "$sd_current_mode" = rw ]; then
+        sd_remount ro || {
+            echo "WARNING: SD read-only remount not verified: $OUTBASE" >&2
+            return 1
+        }
+    fi
+    [ "$sd_sync_ok" = 0 ] || return 1
+    SD_RESTORE_RO=0
+}
+
+entry_cleanup() {
+    entry_rc=$?
+    sd_restore_ro || entry_rc=1
+    rmdir /tmp/dh_proj_entry.lock 2>/dev/null || true
+    trap - 0
+    exit "$entry_rc"
+}
+trap entry_cleanup 0
 for d in /navi /media/front_usb/* /rw_data/media/front_usb/* /media/rear_usb/* /rw_data/media/rear_usb/* /mnt/*; do
     if [ -f "$d/g80_overlay.tar" ]; then
         OUTBASE="$d"
@@ -29,11 +86,19 @@ if [ -z "$OUTBASE" ]; then
 fi
 
 if [ -z "$OUTBASE" ]; then
-    rmdir /tmp/dh_proj_entry.lock 2>/dev/null
     exit 1
 fi
 
-mount -n -o remount,rw "$OUTBASE" 2>/dev/null || mount -o remount,rw "$OUTBASE" 2>/dev/null || true
+SD_INITIAL_MODE=$(sd_mount_mode) || {
+    echo "FATAL: SD mountpoint not verified: $OUTBASE" >&2
+    exit 1
+}
+if [ "$SD_INITIAL_MODE" = ro ]; then
+    # Record ownership before attempting the change, so even a partially
+    # successful remount is restored on any normal exit path.
+    SD_RESTORE_RO=1
+    sd_remount rw || { echo "FATAL: cannot make SD writable: $OUTBASE" >&2; exit 1; }
+fi
 
 LOGDIR="$OUTBASE/proj_logs"
 mkdir -p "$LOGDIR" 2>/dev/null
@@ -64,6 +129,78 @@ else
 fi
 RUN_PID=$!
 
+# BusyBox/POSIX mv -i refuses an occupied file on EOF, but may return 0
+# when skipping. Verify the actual result and content, not merely its status.
+retire_one_trigger() {
+    retire_src=$1
+    retire_dst=$2
+    [ -f "$retire_src" ] && [ ! -L "$retire_src" ] &&
+        [ ! -e "$retire_dst" ] && [ ! -L "$retire_dst" ] || return 1
+    retire_digest=$(md5sum < "$retire_src") || return 1
+    retire_mv_rc=0
+    mv -i "$retire_src" "$retire_dst" </dev/null || retire_mv_rc=$?
+    sync || return 1
+    [ "$retire_mv_rc" = 0 ] &&
+        [ ! -e "$retire_src" ] && [ ! -L "$retire_src" ] &&
+        [ -f "$retire_dst" ] && [ ! -L "$retire_dst" ] &&
+        [ "$(md5sum < "$retire_dst")" = "$retire_digest" ]
+}
+
+# Retire only the two canonical SD-root triggers after this run's verified
+# stage success. Never overwrite a prior recovery copy, or remove any file.
+retire_install_triggers() {
+    [ "$RUN_RC" = 0 ] || return 1
+    if [ -e "$OUTBASE/KEEP_INSTALLER" ] || [ -L "$OUTBASE/KEEP_INSTALLER" ]; then
+        echo "=== KEEP_INSTALLER: installation triggers preserved ===" >> "$LOGDIR/00_entry.log"
+        return 0
+    fi
+    # The stock map card contains MAP or DATA. Dedicated installer SD/USB
+    # media remain reusable; neither an unknown path nor a symlink is a map.
+    if ! { [ -d "$OUTBASE/MAP" ] && [ ! -L "$OUTBASE/MAP" ]; } &&
+       ! { [ -d "$OUTBASE/DATA" ] && [ ! -L "$OUTBASE/DATA" ]; }; then
+        echo "=== dedicated update SD: installation triggers preserved ===" >> "$LOGDIR/00_entry.log"
+        return 0
+    fi
+    # A runner exit 0 by itself is insufficient (e.g. duplicate runner or
+    # a wrapper that returned before the installer actually staged a candidate).
+    grep -Fxq "STAGING_VERIFIED=1" "$RUNNER_LOG" 2>/dev/null || {
+        echo "WARNING: no current staging receipt; installation triggers preserved" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    [ "$(sd_mount_mode)" = rw ] || {
+        echo "WARNING: SD not confirmed writable; installation triggers preserved" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    marker="$OUTBASE/INSTALL_GCS_V1"
+    entry="$OUTBASE/AppUpgrade"
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ -f "$entry" ] && [ ! -L "$entry" ] &&
+        [ ! -e "$marker.done" ] && [ ! -L "$marker.done" ] &&
+        [ ! -e "$entry.installed" ] && [ ! -L "$entry.installed" ] || {
+        echo "WARNING: canonical trigger or destination ambiguous; installation triggers preserved" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    # The running installer emits the hash of the verified packaged entry.
+    # Never rename a stock/foreign AppUpgrade substituted during staging.
+    entry_digest=$(md5sum "$entry" 2>/dev/null | awk '{print $1}')
+    [ -n "$entry_digest" ] &&
+        grep -Fxq "STAGING_APPUPGRADE_MD5=$entry_digest" "$RUNNER_LOG" 2>/dev/null || {
+        echo "WARNING: AppUpgrade identity not verified; installation triggers preserved" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    # Disable stock's entry first. Each same-directory rename is atomic, but
+    # the pair is not: interruption after the first rename still suppresses
+    # the repeated popup. If the second fails, keep both surviving names.
+    retire_one_trigger "$entry" "$entry.installed" || {
+        echo "WARNING: AppUpgrade retirement incomplete; inspect SD names" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    retire_one_trigger "$marker" "$marker.done" || {
+        echo "WARNING: marker retirement incomplete; AppUpgrade.installed retained" >> "$LOGDIR/00_entry.log"
+        return 1
+    }
+    echo "=== staging verified; AppUpgrade.installed and INSTALL_GCS_V1.done retained ===" >> "$LOGDIR/00_entry.log"
+}
+
 # Hold AppUpgrade so stock AppSettings does not trigger premature reboot.
 # For install_v1, poll the installer: if it fails (non-zero exit) release after a short
 # pause (20s) instead of keeping the stock update screen frozen for the full 600s.
@@ -80,10 +217,17 @@ if [ "$MODE" = "install_v1" ]; then
     RUN_RC=$?
     if [ "$RUN_RC" -ne 0 ]; then
         echo "=== install failed (rc=$RUN_RC); short 20s wait ===" >> "$LOGDIR/00_entry.log" 2>&1
+        sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
         sleep 20
-    elif [ "$WAITED" -lt 600 ]; then
-        # Keep the original total hold budget, not another 600 seconds.
-        sleep $((600 - WAITED))
+    else
+        retire_install_triggers || true
+        # No more installation writes while holding the stock update screen.
+        # A failed restoration must not shorten the existing safety hold.
+        sd_restore_ro || echo "WARNING: will retry SD restoration on exit" >&2
+        if [ "$WAITED" -lt 600 ]; then
+            # Keep the original total hold budget, not another 600 seconds.
+            sleep $((600 - WAITED))
+        fi
     fi
 else
     sleep 300

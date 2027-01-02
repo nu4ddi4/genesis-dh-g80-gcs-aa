@@ -512,7 +512,7 @@ def render_install_scripts(
         dst.write_bytes(raw)
         dst.chmod(0o755)
 
-    # Render install_gcs_v1.sh updating ONLY the 8 build-specific MD5 variables
+    # Render install_gcs_v1.sh updating ONLY the 9 build-specific MD5 variables
     inst_txt = (inst_dir / "install_gcs_v1.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
     # boot_hook_v1.sh / post_boot_v1.sh are rendered above, so hash the exact bytes
     # written to the SD card package and inject those MD5s into install_gcs_v1.sh.
@@ -522,6 +522,7 @@ def render_install_scripts(
         "MD5_BOOT_HOOK_SH": boot_hook_md5,
         "MD5_POST_BOOT_SH": post_boot_md5,
         "MD5_RECOVERY_GUARD_SH": md5_file(out_dir / "recovery_guard_v1.sh"),
+        "MD5_APPUPGRADE_SH": md5_file(out_dir / "AppUpgrade"),
         "MD5_G80_OVERLAY_TAR": md5_map["g80_overlay.tar"],
         "MD5_G80_PATCH_V3_TAR": md5_map["g80_patch_v3.tar"],
         "MD5_G80_MANUAL_TAR": md5_map["g80_manual_v16.tar"],
@@ -551,6 +552,8 @@ def render_install_scripts(
         "=============================================================\n"
         "1. Copy ALL files in this folder to the root of your Genesis DH SD card\n"
         "   (Keep your existing map data & stock BIN/APPNAVI/LIB intact!).\n"
+        "   Before copying, preserve any original OEM AppUpgrade as AppUpgrade.stock.bak; never overwrite a backup.\n"
+        "   MAP/DATA cards retire verified patch triggers on success. KEEP_INSTALLER opts out.\n"
         "   * All Genesis DH map versions are supported automatically.\n"
         "   * If upgrading from v1.0-v1.2.2, also create an empty file named\n"
         "     DISABLE_GCS on the SD card root and reboot once first.\n"

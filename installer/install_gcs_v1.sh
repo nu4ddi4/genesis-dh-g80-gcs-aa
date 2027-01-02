@@ -1,6 +1,6 @@
 #!/bin/sh
 # Genesis DH -> G80 2018 GCS (DH18MY) Release v1.2.3 Reusable Persistent Installer
-# - Reusable on BOTH bench unit & real car (does NOT rename/delete INSTALL_GCS_V1!)
+# - AppUpgrade retires canonical SD triggers only after confirmed stage success; KEEP_INSTALLER opts out.
 # - Installs into isolated /usr_data/dh_gcs_v1 (does NOT touch sibling /usr_data/dh_proj_overlay!)
 # - Unifies ALL boot/standby/camera logo PNGs + FreezeFB=0 xorg.conf overlay for G80 2018 GCS boot logo
 # - Adds ONLY 1 reversible hook line to /etc/rc.d/rc.sysinit (backs up to .dh_orig first).
@@ -19,20 +19,82 @@ MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
 MD5_BOOT_HOOK_SH="beffc1704e41bc9fb04a34c06dd7ebd5"
 MD5_POST_BOOT_SH="0996019045d1b0fcf8bfea6fd052d2ee"
-MD5_RECOVERY_GUARD_SH="483a14bb5271407c22ddcb2c1e615267"
+MD5_APPUPGRADE_SH="654c947b5ba60251cb59a1c6b57c6bbd"
+MD5_RECOVERY_GUARD_SH="760e26c420809f44e43de2681824e946"
 
 LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    echo "Another install_gcs_v1 instance is already running; exiting."
-    exit 0
+    echo "Another install_gcs_v1 instance is already running; no staging receipt."
+    exit 2
 fi
 # Lock acquired: release it on EVERY exit path from here on (never touch a lock owned by another instance)
-trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' 0
-
+SD_RESTORE_RO=0
 OUTBASE="$1"
 [ -z "$OUTBASE" ] && OUTBASE="/navi"
 
-mount -n -o remount,rw "$OUTBASE" 2>/dev/null || mount -o remount,rw "$OUTBASE" 2>/dev/null || true
+# SD mount ownership: never remount an already-writable or unknown path.
+# Match the exact mountpoint, not a similarly named device or parent FS.
+sd_mount_mode() {
+    SD_MOUNT_PATH="$OUTBASE" awk '
+        {
+            mp=$2
+            gsub(/\\040/, " ", mp)
+            if (mp != ENVIRON["SD_MOUNT_PATH"]) next
+            found++
+            n=split($4, opts, ",")
+            for (i=1; i<=n; i++) {
+                if (opts[i]=="ro" || opts[i]=="rw") {
+                    if (mode!="") bad=1
+                    mode=opts[i]
+                }
+            }
+        }
+        END {
+            if (found==1 && !bad && (mode=="ro" || mode=="rw")) print mode
+            else exit 1
+        }
+    ' /proc/mounts
+}
+
+sd_remount() {
+    ( mount -n -o "remount,$1" "$OUTBASE" 2>/dev/null ||
+      mount -o "remount,$1" "$OUTBASE" 2>/dev/null ) &&
+        [ "$(sd_mount_mode)" = "$1" ]
+}
+
+sd_restore_ro() {
+    [ "$SD_RESTORE_RO" = 1 ] || return 0
+    sd_sync_ok=0
+    sync || sd_sync_ok=1
+    sd_current_mode=$(sd_mount_mode) || {
+        echo "WARNING: SD mountpoint no longer verified: $OUTBASE" >&2
+        return 1
+    }
+    if [ "$sd_current_mode" = rw ]; then
+        sd_remount ro || {
+            echo "WARNING: SD read-only remount not verified: $OUTBASE" >&2
+            return 1
+        }
+    fi
+    [ "$sd_sync_ok" = 0 ] || return 1
+    SD_RESTORE_RO=0
+}
+
+install_cleanup() {
+    install_rc=$?
+    sd_restore_ro || install_rc=1
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    trap - 0
+    exit "$install_rc"
+}
+trap install_cleanup 0
+# AppUpgrade already owns any SD remount. A direct bench/QEMU invocation
+# may use a writable ordinary directory: do not remount an unknown parent.
+SD_INITIAL_MODE=$(sd_mount_mode) || SD_INITIAL_MODE=unknown
+if [ "$SD_INITIAL_MODE" = ro ]; then
+    SD_RESTORE_RO=1
+    sd_remount rw || { echo "FATAL: cannot make SD writable: $OUTBASE" >&2; exit 1; }
+fi
 
 LOGDIR="$OUTBASE/proj_logs"
 mkdir -p "$LOGDIR" 2>/dev/null || true
@@ -442,8 +504,100 @@ manifest_md5=$(md5sum "$TARGET/.recovery.md5" | awk '{print $1}')
     sync && mv -f "$TARGET/.ready_v1.tmp" "$TARGET/.ready_v1" && sync ||
     { log "FATAL: could not arm candidate"; exit 1; }
 
-# NOTE: INSTALL_GCS_V1 marker is intentionally KEPT intact so this SD card can install on multiple units (bench + real car)!
-log "  Reusable installer mode: INSTALL_GCS_V1 kept intact for multi-unit installs."
+# Capture the exact package's allowlisted artifacts after successful staging.
+# The expected hashes below are the same 23 checks already verified at Step 1.
+# Optional triggers are recorded only when their exact packaged bytes match.
+# The independent guard uses this internal (not SD-supplied) record on uninstall.
+capture_sd_artifacts() {
+    SD_APPUPGRADE_MD5=
+    [ -f "$OUTBASE/AppUpgrade" ] && [ ! -L "$OUTBASE/AppUpgrade" ] &&
+        [ "$(md5sum < "$OUTBASE/AppUpgrade" | awk '{print $1}')" = "$MD5_APPUPGRADE_SH" ] &&
+        SD_APPUPGRADE_MD5=$MD5_APPUPGRADE_SH
+    # A dedicated update card cannot replace the last verified map-card
+    # manifest. KEEP_INSTALLER also preserves the prior cleanup record.
+    if [ -e "$OUTBASE/KEEP_INSTALLER" ] || [ -L "$OUTBASE/KEEP_INSTALLER" ]; then
+        return 0
+    fi
+    if ! { [ -d "$OUTBASE/MAP" ] && [ ! -L "$OUTBASE/MAP" ]; } &&
+       ! { [ -d "$OUTBASE/DATA" ] && [ ! -L "$OUTBASE/DATA" ]; }; then
+        return 0
+    fi
+    sd_manifest="$REC/sd_artifacts.v1"
+    [ ! -L "$sd_manifest" ] && [ ! -d "$sd_manifest" ] &&
+        [ ! -e "$sd_manifest.tmp" ] && [ ! -L "$sd_manifest.tmp" ] || return 1
+    (
+        umask 077
+        set -C
+        {
+            cat <<EOF_SD_ARTIFACTS || exit 1
+$MD5_G80_OVERLAY_TAR g80_overlay.tar
+$MD5_G80_PATCH_V3_TAR g80_patch_v3.tar
+$MD5_G80_MANUAL_TAR g80_manual_v16.tar
+a2d1f949c34a4f6dda7fd38ad277fcc5 g80_18_upgrade.xml
+6c49c3291ef54c2b90faf5bda43fee4c UIStateManagerDaemon_v30
+2a61bce14aac410c39f15613db618553 AppProjection_v28
+8ba762748e8555956bbe26e59bf5f062 APPNAVI_v25
+7d93af85176189736851bfcac8a7af7a dhavn_wm_v18
+78dd89d65b1bd67bc5bb28b70ecb48d3 AppSettings_v11
+7c0777dfa50725bdf30846574918b866 AppHomeMenu_v11
+76030e02be83b9a3dbc32c0fac62c6b2 AppBtPhone_v11
+843e3562b38ef187c4120ef57c6401c9 AppStandBy_v11
+9b985995dc368083332c05eae58efde0 libqmlstatusbarplugin_v13.so
+472f05d099cbf61c70d4513d596cbf49 liblinux-head-unit_v21.so
+39557e489e5bffa344d69e2378910364 libAAPMediaFramework_v21.so
+c0e1a1d757be549b776a83a2f260971b libiPodController_v6.so
+dcfb9eff6aebd645076c22f3f6664609 librpmclient_v18.so
+ce18a5e061447588917aeaf47051ee42 asound_v27.conf
+$MD5_AA_HUD_BRIDGE_SO libaa_hud_bridge.so
+$MD5_NAVI_TBT_GUARD_SO libnavi_tbt_guard.so
+$MD5_BOOT_HOOK_SH boot_hook_v1.sh
+$MD5_POST_BOOT_SH post_boot_v1.sh
+$MD5_RECOVERY_GUARD_SH recovery_guard_v1.sh
+EOF_SD_ARTIFACTS
+            if [ -n "$SD_APPUPGRADE_MD5" ]; then
+                printf '%s %s\n' "$SD_APPUPGRADE_MD5" AppUpgrade || exit 1
+            fi
+            if [ -f "$OUTBASE/install_gcs_v1.sh" ] && [ ! -L "$OUTBASE/install_gcs_v1.sh" ] &&
+                [ -f "$0" ] && cmp -s "$OUTBASE/install_gcs_v1.sh" "$0"; then
+                sd_install_md5=$(md5sum < "$0" | awk '{print $1}')
+                [ -n "$sd_install_md5" ] &&
+                    printf '%s %s\n' "$sd_install_md5" install_gcs_v1.sh || exit 1
+            fi
+            if [ -f "$OUTBASE/INSTALL_GCS_V1" ] && [ ! -L "$OUTBASE/INSTALL_GCS_V1" ]; then
+                sd_expected_marker=$(printf 'INSTALL_V1\n' | md5sum | awk '{print $1}')
+                sd_marker_hash=$(md5sum < "$OUTBASE/INSTALL_GCS_V1" | awk '{print $1}')
+                if [ "$sd_marker_hash" = "$sd_expected_marker" ] ||
+                   [ "$sd_marker_hash" = d41d8cd98f00b204e9800998ecf8427e ]; then
+                    printf '%s %s\n' "$sd_marker_hash" INSTALL_GCS_V1 || exit 1
+                fi
+            fi
+            # Optional package guide/DPI are preserved only if recognizable
+            # now and still byte-identical at uninstall. Leave logs and any
+            # modified/unrecognized user files alone.
+            if [ -f "$OUTBASE/HOW_TO_INSTALL.txt" ] && [ ! -L "$OUTBASE/HOW_TO_INSTALL.txt" ] &&
+                [ "$(wc -c < "$OUTBASE/HOW_TO_INSTALL.txt")" -le 65536 ]; then
+                case "$(head -n 1 "$OUTBASE/HOW_TO_INSTALL.txt")" in
+                    "Genesis DH (DIS 2.0) -> G80 2018 GCS + Android Auto ("*)
+                        sd_guide_md5=$(md5sum < "$OUTBASE/HOW_TO_INSTALL.txt" | awk '{print $1}')
+                        [ -n "$sd_guide_md5" ] && printf '%s %s\n' "$sd_guide_md5" HOW_TO_INSTALL.txt || exit 1 ;;
+                esac
+            fi
+            if [ -f "$OUTBASE/AA_DPI.txt" ] && [ ! -L "$OUTBASE/AA_DPI.txt" ] &&
+                [ "$(wc -c < "$OUTBASE/AA_DPI.txt")" -le 8 ]; then
+                sd_dpi=$(cat "$OUTBASE/AA_DPI.txt")
+                case "$sd_dpi" in
+                    1[0-9][0-9]|2[0-5][0-9]|260)
+                        sd_dpi_md5=$(md5sum < "$OUTBASE/AA_DPI.txt" | awk '{print $1}')
+                        [ -n "$sd_dpi_md5" ] && printf '%s %s\n' "$sd_dpi_md5" AA_DPI.txt || exit 1 ;;
+                esac
+            fi
+        } > "$sd_manifest.tmp"
+    ) && sync && mv -f "$sd_manifest.tmp" "$sd_manifest" && sync
+}
+
+# AppUpgrade alone handles SD trigger retirement after waiting for this
+# installer's exit status and current-run staging receipt. Direct bench
+# staging leaves the SD triggers alone; KEEP_INSTALLER retains them too.
 
 # Manual stock request always takes precedence. A caller may remove the
 # DISABLE_GCS marker while parked after inspecting the staged update.
@@ -453,7 +607,15 @@ log "=========================================="
 log "STAGED: DH -> G80 2018 GCS v1.2.3; trial pending on next eligible boot."
 log "Restart manually while parked, after checking staging result. No forced reboot."
 log "=========================================="
-sync
-
+sync || exit 1
+capture_sd_artifacts || {
+    SD_APPUPGRADE_MD5=
+    log "WARNING: SD cleanup manifest not committed; preserving installer trigger"
+}
+sync || exit 1
+# Machine-readable receipt emitted only after the candidate has been armed
+# and the final sync succeeded. AppUpgrade's runner log is fresh for this run.
+[ -z "$SD_APPUPGRADE_MD5" ] || printf 'STAGING_APPUPGRADE_MD5=%s\n' "$SD_APPUPGRADE_MD5" || exit 1
+printf '%s\n' "STAGING_VERIFIED=1" || exit 1
 sync || exit 1
 exit 0

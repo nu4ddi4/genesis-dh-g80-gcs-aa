@@ -73,6 +73,8 @@ elapsed=0
 kill() { [ "$elapsed" -lt "$RUN_FOR" ]; }
 sleep() { elapsed=$((elapsed + $1)); printf '%s\\n' "$elapsed" > "$LOGDIR/elapsed"; }
 wait() { return "$RETURN_RC"; }
+sd_restore_ro() { :; }
+retire_install_triggers() { printf '%s\\n' "$RUN_RC" > "$LOGDIR/retire_called"; }
 """ + block
             r = subprocess.run(["/bin/dash", "-c", script, "fixture", td, str(run_for), str(rc)],
                                capture_output=True, text=True, check=False)
