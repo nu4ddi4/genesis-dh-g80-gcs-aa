@@ -16,6 +16,9 @@ for name in ("filedialog", "messagebox", "scrolledtext", "ttk"):
     setattr(fake_tk, name, types.SimpleNamespace())
 fake_tk.messagebox.NO = "no"
 fake_tk.messagebox.askyesno = Mock()
+fake_tk.messagebox.showinfo = Mock()
+fake_tk.messagebox.showwarning = Mock()
+fake_tk.messagebox.showerror = Mock()
 spec = importlib.util.spec_from_file_location("_gui_builder_headless", TOOLS / "gui_builder.py")
 gui = importlib.util.module_from_spec(spec)
 with patch.dict(sys.modules, {"tkinter": fake_tk}):
@@ -27,6 +30,12 @@ class GuiLogicTests(unittest.TestCase):
         self.app = gui.BuilderApp.__new__(gui.BuilderApp)
         app = self.app
         app._running = False
+        app._update_checking = False
+        app._update_downloading = False
+        app._update_applying = False
+        app._pending_release = None
+        app.update_btn = Mock()
+        app.update_status_var = Mock()
         app._validation_after = None
         app._validation_generation = 0
         app._validation_requests = queue.Queue(maxsize=1)
@@ -103,6 +112,59 @@ class GuiLogicTests(unittest.TestCase):
         with patch.object(gui, "open_folder") as opened:
             a._open_preserved_output()
             opened.assert_called_once_with(saved)
+
+    @staticmethod
+    def _release():
+        return types.SimpleNamespace(version="1.2.4", notes="changes", release_url="https://github.com/nu4ddi4/genesis-dh-g80-gcs-aa/releases/tag/v1.2.4")
+
+    def test_startup_check_failure_silent(self):
+        a = self.app
+        a._update_checking = True
+        with patch.object(gui.messagebox, "showwarning") as warning:
+            a._handle_update_check(False, None, "offline")
+            warning.assert_not_called()
+        self.assertFalse(a._update_checking)
+
+    def test_declined_windows_offer_does_not_download(self):
+        a = self.app
+        with patch.object(gui, "can_auto_update", return_value=True), \
+             patch.object(gui.messagebox, "askyesno", return_value=False), \
+             patch.object(gui, "prepare_update") as download, patch.object(gui.threading, "Thread") as thread:
+            a._offer_release(self._release())
+            download.assert_not_called()
+            thread.assert_not_called()
+        self.assertFalse(a._update_downloading)
+
+    def test_source_offer_only_opens_release_page_after_consent(self):
+        a = self.app
+        release = self._release()
+        with patch.object(gui, "can_auto_update", return_value=False), \
+             patch.object(gui.messagebox, "askyesno", return_value=True), \
+             patch.object(gui, "prepare_update") as download, patch.object(gui.webbrowser, "open") as browser:
+            a._offer_release(release)
+            download.assert_not_called()
+            browser.assert_called_once_with(release.release_url)
+
+    def test_new_release_deferred_during_build(self):
+        a = self.app
+        a._running = True
+        release = self._release()
+        with patch.object(gui.messagebox, "askyesno") as confirm:
+            a._handle_update_check(False, release, None)
+            confirm.assert_not_called()
+        self.assertIs(a._pending_release, release)
+
+    def test_verified_download_decline_never_launches_helper(self):
+        a = self.app
+        a._update_downloading = True
+        prepared = Mock()
+        with patch.object(gui.messagebox, "askyesno", return_value=False), \
+             patch.object(gui, "discard_prepared_update") as discard, \
+             patch.object(gui, "launch_update_helper") as launch:
+            a._handle_prepared_update(prepared)
+            discard.assert_called_once_with(prepared)
+            launch.assert_not_called()
+        self.assertFalse(a._update_downloading)
 
 
 if __name__ == "__main__":
