@@ -94,21 +94,21 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
           Copy-Item dist\GenesisDH_Builder.exe release_out\GenesisDH_Builder.exe
-          Copy-Item prebuilt\libaa_hud_bridge.so release_out\libaa_hud_bridge.so
-          Copy-Item prebuilt\libnavi_tbt_guard.so release_out\libnavi_tbt_guard.so
-          $lines = @()
-          foreach ($name in @("GenesisDH_Builder.exe", "libaa_hud_bridge.so", "libnavi_tbt_guard.so")) {
-            $h = (Get-FileHash -Algorithm SHA256 "release_out\$name").Hash.ToLower()
-            $lines += "$h  $name"
-          }
-          [System.IO.File]::WriteAllLines("$PWD\release_out\SHA256SUMS.txt", $lines)
+          # The verified bridges remain inside the onefile EXE; do not
+          # publish them as separate release files. Keep SHA256SUMS for
+          # installed updater versions that require this manifest.
+          $name = "GenesisDH_Builder.exe"
+          $h = (Get-FileHash -Algorithm SHA256 "release_out\$name").Hash.ToLower()
+          [System.IO.File]::WriteAllLines("$PWD\release_out\SHA256SUMS.txt", [string[]]@("$h  $name"))
           Get-Content release_out\SHA256SUMS.txt
 
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: genesis-dh-builder-windows
-          path: release_out/*
+          path: |
+            release_out/GenesisDH_Builder.exe
+            release_out/SHA256SUMS.txt
 
       - name: Publish assets to GitHub Release (on tag push)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -129,6 +129,6 @@ jobs:
             echo "Unexpected release kind: $KIND" >&2
             exit 1
           fi
-          gh release create "$TAG" release_out/* \
+          gh release create "$TAG" release_out/GenesisDH_Builder.exe release_out/SHA256SUMS.txt \
             --verify-tag --title "$TAG — Genesis DH -> G80 2018 GCS + AA Builder" \
             "${FLAGS[@]}"

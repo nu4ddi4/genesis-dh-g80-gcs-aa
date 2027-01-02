@@ -29,6 +29,7 @@ from build_sd_native import run_build  # noqa: E402
 from builder_workflow import (  # noqa: E402
     VerifiedPackagePublishError, build_verified_package, select_firmware, validate_output_parent,
     SDMarkerSnapshot, get_sd_marker_state, set_sd_marker,
+    SDWriteTarget, SDWriteResult, inspect_sd_write_target, copy_verified_package_to_sd,
 )
 from collect_logs import check_sd_card, collect_bug_report_zip  # noqa: E402
 from builder_updater import (  # noqa: E402
@@ -84,6 +85,8 @@ class BuilderApp(tk.Tk):
         self._running = False
         self._sd_busy = False
         self._sd_writing = False
+        self._sd_copy_active = False
+        self._builder_input_ok = False
         self._sd_snapshot: SDMarkerSnapshot | None = None
         self._update_checking = False
         self._update_downloading = False
@@ -150,7 +153,7 @@ class BuilderApp(tk.Tk):
             foreground="#444444",
         )
         sub.pack(anchor="w", pady=(0, 4))
-        ttk.Label(container, text="개발판: QEMU 복구 시험 통과 · 실차 검증 전 · 실제 SD에 자동 설치하지 않습니다.",
+        ttk.Label(container, text="개발판: QEMU 복구 시험 통과 · 실차 검증 전 · SD 복사와 차량 설치는 별개입니다.",
                   foreground="#a33b00", wraplength=660).pack(anchor="w", pady=(0, 8))
 
         # Section 1: G80 source folder
@@ -174,7 +177,7 @@ class BuilderApp(tk.Tk):
         self.output_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.output_btn = ttk.Button(row2, text="찾아보기...", command=self._browse_out)
         self.output_btn.pack(side="right")
-        ttk.Label(f2, text="공식 펌웨어 또는 SD 카드에 직접 덮어쓰지 않습니다. 기존 결과도 유지합니다.", foreground="#555555", wraplength=650).pack(anchor="w", pady=(4, 0))
+        ttk.Label(f2, text="PC에 먼저 생성·검증합니다. SD 쓰기는 별도 버튼과 확인창에서 실행하며 기존 PC 결과도 유지합니다.", foreground="#555555", wraplength=650).pack(anchor="w", pady=(4, 0))
 
         # Section 3: Android Auto DPI
         f3 = ttk.LabelFrame(container, text="3. 화면 크기 (선택 사항 · 기본값 권장)", padding=10)
@@ -210,6 +213,16 @@ class BuilderApp(tk.Tk):
         self.preserved_btn = ttk.Button(act, text="보존 검증본 열기", command=self._open_preserved_output, state="disabled")
         self.preserved_btn.pack(side="left", padx=4)
         ttk.Button(act, text="복구 안내", command=self._show_recovery).pack(side="left", padx=4)
+        write_actions = ttk.Frame(container)
+        write_actions.pack(fill="x", pady=(0, 6))
+        self.direct_write_btn = ttk.Button(write_actions, text="SD에 바로 쓰기 (생성 후 복사)",
+                                           command=lambda: self._choose_sd_write_target(True), state="disabled")
+        self.direct_write_btn.pack(side="left", padx=(0, 6))
+        self.existing_write_btn = ttk.Button(write_actions, text="기존 검증 패키지 SD에 복사",
+                                             command=lambda: self._choose_sd_write_target(False))
+        self.existing_write_btn.pack(side="left")
+        ttk.Label(container, text="PC 검증본을 보존하고 확인된 FAT32 SD에 설치 파일만 복사합니다. 자동 포맷하지 않습니다.",
+                  foreground="#555555", wraplength=680).pack(anchor="w", pady=(0, 4))
         ttk.Label(container, textvariable=self.status_var, wraplength=680).pack(anchor="w", pady=(0, 4))
         ttk.Label(container, textvariable=self.preserved_var, foreground="#a33b00", wraplength=680).pack(anchor="w")
 
@@ -222,6 +235,7 @@ class BuilderApp(tk.Tk):
         self._mutable_controls = [self.source_entry, self.source_btn, self.output_entry,
                                   self.output_btn, self.dpi_combo, self.custom_spin]
         self._build_sd_ui(sd_page)
+        self._sync_direct_write_controls()
 
     def _build_sd_ui(self, parent) -> None:
         ttk.Label(parent, text="SD 마커 관리", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0, 6))
@@ -283,6 +297,114 @@ class BuilderApp(tk.Tk):
             if off is not None:
                 off.configure(state="normal" if writable and state == "active" else "disabled")
 
+    def _sync_direct_write_controls(self) -> None:
+        idle = not (self._running or self._update_downloading or self._sd_busy)
+        self.direct_write_btn.configure(state="normal" if idle and self._builder_input_ok else "disabled")
+        self.existing_write_btn.configure(state="normal" if idle else "disabled")
+
+    def _choose_sd_write_target(self, build_first: bool) -> None:
+        if self._running or self._update_downloading or self._sd_busy:
+            return
+        package = None
+        if not build_first:
+            if self._last_output is not None:
+                package = self._last_output
+            else:
+                chosen = filedialog.askdirectory(title="검증된 PC 패키지 폴더 선택", mustexist=True)
+                if not chosen:
+                    return
+                package = Path(chosen)
+        selected = filedialog.askdirectory(title="설치 파일을 복사할 FAT32 SD 최상위 선택", mustexist=True)
+        if not selected:
+            return
+        self._begin_sd_job(False)
+        self.status_var.set("선택 SD의 드라이브 유형·용량·파티션 확인 중…")
+        def worker() -> None:
+            try:
+                self._events.put(("sd_write_target", (inspect_sd_write_target(selected), package, build_first, None)))
+            except Exception as exc:
+                self._events.put(("sd_write_target", (None, package, build_first, str(exc))))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_sd_write_target(self, target: SDWriteTarget | None, package: Path | None,
+                                build_first: bool, error: str | None) -> None:
+        self._sd_busy = self._sd_writing = False
+        if target is None or not target.writable:
+            self.status_var.set("SD 쓰기 대상 확인 실패")
+            messagebox.showerror("SD 쓰기 대상 확인", error or "SD 카드가 읽기 전용입니다.")
+        else:
+            kind = {"blank": "빈 업데이트 전용 SD", "map": "순정 지도 SD",
+                    "package": "기존 업데이트 SD"}.get(target.kind, target.kind)
+            action = "PC 패키지를 먼저 생성·검증한 뒤 SD에 쓰기" if build_first else f"기존 PC 패키지 검증 후 SD에 쓰기\n{package}"
+            text = (f"대상: {target.root} ({kind})\n여유 공간: {target.free_bytes / 1024**3:.2f} GiB\n\n"
+                    f"{action}\n\n"
+                    "순정 지도·펌웨어·복구 마커는 변경하지 않습니다. 확인된 기존 AppUpgrade와 설치 파일은 보존하고, "
+                    "검증되지 않은 충돌 파일이 있으면 중단합니다. SD를 뽑지 마세요.\n"
+                    "이것은 SD 준비 작업이며 실제 차량 설치는 별도로 확인해야 합니다. 계속할까요?")
+            if messagebox.askyesno("SD 쓰기 확인", text, default=messagebox.NO):
+                self._sd_snapshot = None
+                if build_first:
+                    self._start_build(target)
+                elif package is not None:
+                    self._start_existing_sd_copy(package, target)
+                if self._running:
+                    return
+            else:
+                self.status_var.set("SD 쓰기 취소 · 원본 유지")
+        self._sync_sd_controls()
+        self._validate_g80_hint()
+        self._sync_update_controls()
+        self._sync_direct_write_controls()
+        self._offer_pending_release()
+
+    def _start_existing_sd_copy(self, package: Path, target: SDWriteTarget) -> None:
+        if self._running or self._update_downloading or self._sd_busy:
+            return
+        self._sd_copy_active = True
+        self._set_running(True)
+        self.status_var.set("PC 패키지 재검증 및 SD 복사 중…")
+        self.progress["value"] = 0
+        pc_verified = self._last_output == package
+        threading.Thread(target=lambda: self._run_sd_copy(package, target, pc_verified), daemon=True).start()
+
+    def _run_sd_copy(self, package: Path, target: SDWriteTarget, pc_verified: bool) -> None:
+        """Worker only; do not touch Tk while writing removable media."""
+        try:
+            result = copy_verified_package_to_sd(package, target,
+                progress=lambda pct, msg: self._events.put(("sd_copy_progress", (pct, msg))))
+            self._events.put(("sd_copy_result", (package, target, result, None, pc_verified)))
+        except Exception as exc:
+            self._events.put(("sd_copy_result", (package, target, None, str(exc), pc_verified)))
+
+    def _finish_sd_copy(self, package: Path, target: SDWriteTarget,
+                        result: SDWriteResult | None, error: str | None, pc_verified: bool) -> None:
+        self._sd_copy_active = False
+        # An unverified manually selected folder never becomes a completed build
+        # just because the SD copy was attempted.
+        if pc_verified or result is not None:
+            self._last_output = package
+        self._set_running(False)
+        self.sd_var.set(str(target.root))
+        self._sd_snapshot = None
+        for var in self._sd_marker_vars.values():
+            var.set("확인 필요")
+        if result is None:
+            self.status_var.set("SD 복사 실패 · PC 패키지 보존")
+            self.sd_status_var.set("복사 실패 · 카드 상태 다시 확인 필요")
+            self._append_log(f"[SD COPY ERROR] {error}")
+            messagebox.showerror("SD 복사 실패",
+                f"{error}\n\nPC 패키지 보존: {package}\nSD 복사 완료를 확인하기 전 차량에 사용하지 마세요.")
+        else:
+            self.progress["value"] = 100
+            self.status_var.set("SD 복사 및 파일 무결성 검증 완료 (실차 설치 승인 아님)")
+            self._append_log(f"[SD COPY] {result.files}개 파일 검증 완료: {result.root}")
+            backup = f"\n보존 폴더: {result.backup}" if result.backup else ""
+            messagebox.showinfo("SD 쓰기 완료", f"대상: {result.root}\n{result.files}개 파일 복사·검증 완료{backup}\nPC 검증본: {package}\n\n안전하게 제거하기 전 카드 상태를 확인하세요. 실차 설치가 검증됐다는 의미는 아닙니다.")
+            self._refresh_sd_state()
+        self._sync_sd_controls()
+        self._sync_direct_write_controls()
+        self._offer_pending_release()
+
     def _browse_sd(self) -> None:
         if self._running or self._update_downloading or self._sd_busy:
             return
@@ -313,6 +435,7 @@ class BuilderApp(tk.Tk):
         self.build_btn.configure(state="disabled")
         self._sync_update_controls()
         self._sync_sd_controls()
+        self._sync_direct_write_controls()
 
     def _finish_sd_job(self, snapshot: SDMarkerSnapshot | None, error: str | None, action: str | None) -> None:
         self._sd_busy = self._sd_writing = False
@@ -449,6 +572,8 @@ class BuilderApp(tk.Tk):
             return
         self._cancel_validation()
         self.build_btn.configure(state="disabled")
+        self._builder_input_ok = False
+        self._sync_direct_write_controls()
         self.g80_hint.configure(foreground="#555555")
         if not self.g80_var.get().strip():
             self.g80_check_var.set("공식 G80 2018 펌웨어 폴더를 선택해 주세요.")
@@ -491,6 +616,8 @@ class BuilderApp(tk.Tk):
         self.g80_hint.configure(foreground="#0a7d32" if ok else "#a33b00")
         self.g80_check_var.set(hint)
         self.build_btn.configure(state="normal" if ok else "disabled")
+        self._builder_input_ok = ok
+        self._sync_direct_write_controls()
 
     def _set_running(self, running: bool) -> None:
         self._running = running
@@ -508,6 +635,7 @@ class BuilderApp(tk.Tk):
             self._validate_g80_hint()
         self._sync_update_controls()
         self._sync_sd_controls()
+        self._sync_direct_write_controls()
 
     def _open_last_output(self) -> None:
         if self._last_output is not None:
@@ -536,8 +664,8 @@ class BuilderApp(tk.Tk):
             if not messagebox.askyesno(
                 "생성 진행 중 · 강제 종료?",
                 "정상 생성 중에는 완료될 때까지 기다리는 것을 권장합니다.\n\n"
-                "응답이 장시간 멈춘 경우에만 강제 종료하세요. 미완성 .building_ 폴더가 남을 수 있으며 "
-                "검증 확인 없이 사용하지 마세요. 기존 완성 패키지와 순정 펌웨어는 유지됩니다.\n\n"
+                "응답이 장시간 멈춘 경우에만 강제 종료하세요. 미완성 .building_ 폴더 또는 SD 스테이징/보존 파일이 남을 수 있습니다. "
+                "검증 확인 없이 SD를 차량에 사용하지 마세요. 기존 PC 검증본 및 순정 파일은 보존됩니다.\n\n"
                 "정말 강제 종료하시겠습니까?",
                 default=messagebox.NO,
             ):
@@ -559,7 +687,7 @@ class BuilderApp(tk.Tk):
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
-    def _start_build(self) -> None:
+    def _start_build(self, sd_target: SDWriteTarget | None = None) -> None:
         if self._running or self._update_downloading or self._sd_busy:
             return
         try:
@@ -573,6 +701,7 @@ class BuilderApp(tk.Tk):
         except (ValueError, OSError) as exc:
             messagebox.showerror("입력 확인", str(exc))
             return
+        self._sd_copy_active = sd_target is not None
         self._set_running(True)
         self.progress["value"] = 0
         self.log_box.configure(state="normal")
@@ -587,7 +716,10 @@ class BuilderApp(tk.Tk):
                 result = build_verified_package(Path(source_text), Path(output_text), aa_dpi,
                     build=run_build,
                     progress=lambda pct, msg: self._events.put(("progress", (pct, msg))))
-                self._events.put(("done", result))
+                if sd_target is None:
+                    self._events.put(("done", result))
+                else:
+                    self._run_sd_copy(result, sd_target, True)
             except VerifiedPackagePublishError as exc:
                 self._events.put(("publish_error", exc))
             except Exception as exc:
@@ -695,6 +827,7 @@ class BuilderApp(tk.Tk):
             self._validate_g80_hint()
         self._sync_update_controls()
         self._sync_sd_controls()
+        self._sync_direct_write_controls()
 
     def _handle_prepared_update(self, prepared: PreparedUpdate) -> None:
         self.update_status_var.set("새 EXE SHA-256 검증 완료 · 교체 확인 대기")
@@ -734,6 +867,15 @@ class BuilderApp(tk.Tk):
                 break
             if kind == "sd_job":
                 self._finish_sd_job(*payload)
+            elif kind == "sd_write_target":
+                self._handle_sd_write_target(*payload)
+            elif kind == "sd_copy_progress":
+                pct, msg = payload
+                self.progress["value"] = min(99, max(0, pct))
+                self.status_var.set(f"SD 복사 · {pct}%")
+                self._append_log(msg)
+            elif kind == "sd_copy_result":
+                self._finish_sd_copy(*payload)
             elif kind == "update_check_result":
                 self._handle_update_check(*payload)
             elif kind == "update_prepared":
@@ -773,6 +915,7 @@ class BuilderApp(tk.Tk):
                     "완성 폴더를 열까요?"):
                     self._open_last_output()
             elif kind == "publish_error":
+                self._sd_copy_active = False
                 self._remember_preserved_output(payload.staging)
                 self._set_running(False)
                 self.status_var.set("23/23 검증 완료 · 폴더 이동 실패, 검증본 보존")
@@ -781,6 +924,7 @@ class BuilderApp(tk.Tk):
                     f"{payload}\n\n이것은 실차 설치 승인이 아닙니다. 검증본 폴더를 열까요?"):
                     self._open_preserved_output()
             elif kind == "error":
+                self._sd_copy_active = False
                 self._set_running(False)
                 self.status_var.set("생성 실패 · 완성본으로 저장하지 않았습니다")
                 self._append_log(f"\n[ERROR] {payload}")

@@ -32,9 +32,14 @@ class GuiLogicTests(unittest.TestCase):
         app._running = False
         app._sd_busy = False
         app._sd_writing = False
+        app._sd_copy_active = False
+        app._builder_input_ok = False
+        app._last_output = None
+        app._sync_direct_write_controls = Mock()
         app._sd_snapshot = None
         app.sd_var = Mock()
         app.sd_status_var = Mock()
+        app.status_var = Mock()
         app._sd_marker_vars = {name: Mock() for name, _, _ in gui.SD_MARKER_ROWS}
         app._sync_sd_controls = Mock()
         app._update_checking = False
@@ -58,6 +63,104 @@ class GuiLogicTests(unittest.TestCase):
         app.after = Mock(side_effect=["first", "second", "third"])
         app.after_cancel = Mock()
         app.destroy = Mock()
+
+    def sd_write_target(self):
+        return types.SimpleNamespace(root=Path("SD"), volume_serial=77, writable=True,
+                                     kind="blank", free_bytes=4 * 1024**3)
+
+    def test_sd_direct_write_confirmation_defaults_no(self):
+        a = self.app
+        target = self.sd_write_target()
+        a._sd_busy = True
+        a._start_build = Mock()
+        a._validate_g80_hint = Mock()
+        with patch.object(gui.messagebox, "askyesno", return_value=False) as ask:
+            a._handle_sd_write_target(target, None, True, None)
+            self.assertEqual(ask.call_args.kwargs["default"], gui.messagebox.NO)
+            self.assertIn("SD", ask.call_args.args[1])
+        a._start_build.assert_not_called()
+        self.assertFalse(a._sd_busy)
+
+    def test_sd_direct_write_uses_selected_target_after_consent(self):
+        a = self.app
+        target = self.sd_write_target()
+        a._sd_busy = True
+        a._start_build = Mock(side_effect=lambda _target: setattr(a, "_running", True))
+        with patch.object(gui.messagebox, "askyesno", return_value=True):
+            a._handle_sd_write_target(target, None, True, None)
+        a._start_build.assert_called_once_with(target)
+
+    def test_sd_existing_package_uses_validated_target_after_consent(self):
+        a = self.app
+        target = self.sd_write_target()
+        pkg = Path("verified")
+        a._start_existing_sd_copy = Mock(side_effect=lambda *_: setattr(a, "_running", True))
+        with patch.object(gui.messagebox, "askyesno", return_value=True):
+            a._handle_sd_write_target(target, pkg, False, None)
+        a._start_existing_sd_copy.assert_called_once_with(pkg, target)
+
+    def test_sd_copy_worker_reports_verified_result(self):
+        a = self.app
+        target = self.sd_write_target()
+        pkg = Path("verified")
+        result = types.SimpleNamespace(root=target.root, backup=None, files=27)
+        a._events = queue.Queue()
+        with patch.object(gui, "copy_verified_package_to_sd", return_value=result) as copy:
+            a._run_sd_copy(pkg, target, True)
+            self.assertEqual(copy.call_args.args, (pkg, target))
+        self.assertEqual(a._events.get_nowait(), ("sd_copy_result", (pkg, target, result, None, True)))
+
+    def test_sd_copy_error_preserves_pc_result_without_importing_unknown_folder(self):
+        a = self.app
+        target = self.sd_write_target()
+        a._set_running = Mock()
+        a._append_log = Mock()
+        a.status_var = Mock()
+        a._last_output = Path("previous")
+        with patch.object(gui.messagebox, "showerror") as error:
+            a._finish_sd_copy(Path("unverified"), target, None, "bad package", False)
+            self.assertEqual(a._last_output, Path("previous"))
+            self.assertIsNone(a._sd_snapshot)
+            a._finish_sd_copy(Path("verified"), target, None, "card changed", True)
+            self.assertEqual(a._last_output, Path("verified"))
+            self.assertEqual(error.call_count, 2)
+
+    def test_sd_copy_not_attempted_when_pc_build_fails(self):
+        a = self.app
+        a._events = queue.Queue()
+        a._selected_dpi = Mock(return_value=None)
+        a._set_running = Mock()
+        a._append_log = Mock()
+        a.status_var = Mock()
+        a.log_box = Mock()
+        a.progress = {"value": 0}
+        def launch(*args, **kwargs):
+            kwargs["target"]()
+            return Mock()
+        with patch.object(gui, "build_verified_package", side_effect=RuntimeError("bad firmware")), \
+             patch.object(a, "_run_sd_copy") as write, patch.object(gui.threading, "Thread", side_effect=launch):
+            a._start_build(self.sd_write_target())
+            write.assert_not_called()
+        self.assertEqual(a._events.get_nowait(), ("error", "bad firmware"))
+
+    def test_sd_copy_after_verified_pc_build(self):
+        a = self.app
+        a._events = queue.Queue()
+        a._selected_dpi = Mock(return_value=None)
+        a._set_running = Mock()
+        a._append_log = Mock()
+        a.status_var = Mock()
+        a.log_box = Mock()
+        a.progress = {"value": 0}
+        target = self.sd_write_target()
+        pkg = Path("verified")
+        def launch(*args, **kwargs):
+            kwargs["target"]()
+            return Mock()
+        with patch.object(gui, "build_verified_package", return_value=pkg), \
+             patch.object(a, "_run_sd_copy") as write, patch.object(gui.threading, "Thread", side_effect=launch):
+            a._start_build(target)
+            write.assert_called_once_with(pkg, target, True)
 
     def sd_snapshot(self, **overrides):
         states = {name: "inactive" for name, _, _ in gui.SD_MARKER_ROWS}

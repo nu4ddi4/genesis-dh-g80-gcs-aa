@@ -291,7 +291,7 @@ def resolve_bridges(root: Path, bridge_dir: Path | None, out_dir: Path, log: Cal
 
     raise RuntimeError(
         "Could not find libaa_hud_bridge.so and libnavi_tbt_guard.so. "
-        "Download the prebuilt .so files from GitHub Releases into ./prebuilt/ or pass --bridge-dir."
+        "Use the Windows release EXE, or compile bridges on Linux/WSL with src/hud_bridge/build_and_test.sh and pass --bridge-dir or copy into ./prebuilt/."
     )
 
 
