@@ -64,6 +64,12 @@ class GuiLogicTests(unittest.TestCase):
         return types.SimpleNamespace(root=Path("SD"), volume_serial=77, writable=True,
                                      kind="blank", free_bytes=4 * 1024**3)
 
+    def test_default_dpi_is_explicit_190(self):
+        self.app.dpi_label_var = Mock()
+        self.app.dpi_label_var.get.return_value = gui.DPI_PRESETS[0][0]
+        self.assertEqual(self.app._selected_dpi(), 190)
+
+
     def test_sd_direct_write_confirmation_defaults_no(self):
         a = self.app
         target = self.sd_write_target()

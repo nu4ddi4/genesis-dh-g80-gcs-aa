@@ -22,7 +22,7 @@ MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
 MD5_BOOT_HOOK_SH="beffc1704e41bc9fb04a34c06dd7ebd5"
 MD5_POST_BOOT_SH="0996019045d1b0fcf8bfea6fd052d2ee"
-MD5_APPUPGRADE_SH="70f9380c2d687c015930e9183e309a93"
+MD5_APPUPGRADE_SH="0bff7e60d6e38353badc8287e427749c"
 MD5_RECOVERY_GUARD_SH="760e26c420809f44e43de2681824e946"
 
 LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
@@ -326,7 +326,8 @@ cp -f "$OUTBASE/g80_18_upgrade.xml"           "$TARGET/g80_src/etc/.lge.upgrade.
 # Optional persisted Android Auto DPI config (overridden dynamically by /navi/AA_DPI.txt if present)
 for dpif in "$OUTBASE/AA_DPI.txt" "$OUTBASE/aa_dpi.txt" "$OUTBASE/AA_DPI.TXT" "$OUTBASE/AA_DPI"; do
     if [ -f "$dpif" ]; then
-        cp -f "$dpif" "$TARGET/aa_dpi.conf"
+        stage_or_fail cp -f "$dpif" "$TARGET/aa_dpi.conf"
+        stage_or_fail cmp -s "$dpif" "$TARGET/aa_dpi.conf"
         chmod 644 "$TARGET/aa_dpi.conf" 2>/dev/null || true
         log "  Copied optional AA DPI config from $dpif -> $TARGET/aa_dpi.conf ($(cat "$dpif" 2>/dev/null))"
         break
@@ -454,11 +455,15 @@ RC_ORIG="$RC.dh_orig"
 OLD_LINE='[ -x /usr_data/dh_gcs_v1/boot_hook.sh ] && /usr_data/dh_gcs_v1/boot_hook.sh'
 HOOK_LINE='[ ! -x /usr_data/dh_gcs_recovery/boot_recovery.sh ] || /usr_data/dh_gcs_recovery/boot_recovery.sh || true'
 GUARD="$REC/boot_recovery.sh"
-[ -s "$RC" ] && /bin/dash -n "$RC" || { log "FATAL: invalid factory startup file"; exit 1; }
+VERIFIED_EXISTING_GUARD=0
+REINSTALL_AFTER_RESTORE=0
+PREVIOUS_STARTUP="$RC.dh_pre_uninstall"
+[ -f "$RC" ] && [ ! -L "$RC" ] && [ -s "$RC" ] && /bin/dash -n "$RC" || { log "FATAL: invalid factory startup file"; exit 1; }
 mkdir -p "$REC" && chmod 700 "$REC" || exit 1
 if [ -e "$GUARD" ]; then
     [ -x "$GUARD" ] && [ ! -L "$GUARD" ] && verify_md5 "$GUARD" "$MD5_RECOVERY_GUARD_SH" ||
         { log "FATAL: recovery guard differs; dedicated migration required"; exit 1; }
+    VERIFIED_EXISTING_GUARD=1
 else
     stage_or_fail cp -f "$OUTBASE/recovery_guard_v1.sh" "$GUARD.tmp"
     stage_or_fail chmod 755 "$GUARD.tmp"
@@ -486,14 +491,51 @@ else
           END { if (n != 1) exit 1 }
         ' "$RC" > /tmp/rc.sysinit.recovery || exit 1
     else
-        [ ! -e "$RC_ORIG" ] || { log "FATAL: unexpected old backup; preserve it for review"; exit 1; }
+        if [ -e "$RC_ORIG" ] || [ -L "$RC_ORIG" ]; then
+            # UNINSTALL retains the exact factory backup and independent guard.
+            # Do not adopt an unrelated backup or refresh its recorded digest.
+            [ "$VERIFIED_EXISTING_GUARD" = 1 ] &&
+                [ -f "$RC_ORIG" ] && [ ! -L "$RC_ORIG" ] &&
+                [ -f "$REC/rc.sysinit.orig.md5" ] && [ ! -L "$REC/rc.sysinit.orig.md5" ] &&
+                [ -f "$REC/last_result" ] && [ ! -L "$REC/last_result" ] &&
+                grep -Fxq "factory rc.sysinit restored and verified; recovery files retained" "$REC/last_result" &&
+                verify_md5 "$RC_ORIG" "$(cat "$REC/rc.sysinit.orig.md5")" &&
+                /bin/dash -n "$RC_ORIG" && cmp -s "$RC" "$RC_ORIG" ||
+                { log "FATAL: unexpected old backup; preserve it for review"; exit 1; }
+            REINSTALL_AFTER_RESTORE=1
+        fi
         cp -f "$RC" /tmp/rc.sysinit.recovery &&
             printf '\n# DH GCS recovery dispatcher\n%s\n' "$HOOK_LINE" >> /tmp/rc.sysinit.recovery || exit 1
     fi
     /bin/dash -n /tmp/rc.sysinit.recovery || exit 1
+    # The guard needs a fresh hardlink to the current startup inode on the
+    # next uninstall. Archive, never overwrite, the previous known link.
+    # An unfamiliar file, directory or symlink is preserved and blocks re-arm.
+    if [ "$REINSTALL_AFTER_RESTORE" = 1 ] &&
+        { [ -e "$PREVIOUS_STARTUP" ] || [ -L "$PREVIOUS_STARTUP" ]; }; then
+        [ -f "$PREVIOUS_STARTUP" ] && [ ! -L "$PREVIOUS_STARTUP" ] &&
+            cmp -s "$PREVIOUS_STARTUP" /tmp/rc.sysinit.recovery ||
+            { log "FATAL: unverified pre-uninstall startup; evidence preserved"; exit 1; }
+    fi
     mount -n -o remount,rw / 2>/dev/null || mount -o remount,rw / 2>/dev/null || exit 1
     rc_ok=0
-    if [ ! -e "$RC_ORIG" ]; then
+    if [ "$REINSTALL_AFTER_RESTORE" = 1 ] &&
+        { [ -e "$PREVIOUS_STARTUP" ] || [ -L "$PREVIOUS_STARTUP" ]; }; then
+        archive_dir="$RC.dh_pre_uninstall.archive.$(date +%s).$$"
+        # mkdir is exclusive; never overwrite an older archive. A cut after
+        # the rename still leaves stock and the old verified evidence intact.
+        if ! { [ -f "$PREVIOUS_STARTUP" ] && [ ! -L "$PREVIOUS_STARTUP" ] &&
+            cmp -s "$PREVIOUS_STARTUP" /tmp/rc.sysinit.recovery &&
+            mkdir "$archive_dir" && mv -i "$PREVIOUS_STARTUP" "$archive_dir/rc.sysinit" </dev/null &&
+            [ ! -e "$PREVIOUS_STARTUP" ] && [ ! -L "$PREVIOUS_STARTUP" ] &&
+            cmp -s "$archive_dir/rc.sysinit" /tmp/rc.sysinit.recovery && sync; }; then
+            mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true
+            log "FATAL: previous startup archive not verified; no hook installed"
+            exit 1
+        fi
+        log "Previous verified startup retained in $archive_dir"
+    fi
+    if [ "$REINSTALL_AFTER_RESTORE" = 0 ] && [ ! -e "$RC_ORIG" ] && [ ! -L "$RC_ORIG" ]; then
         cp -pf "$RC" "$RC_ORIG.tmp" && cmp -s "$RC" "$RC_ORIG.tmp" &&
             sync && mv -f "$RC_ORIG.tmp" "$RC_ORIG" && sync || {
             mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || true
@@ -501,10 +543,19 @@ else
         }
     fi
     orig_md5=$(md5sum "$RC_ORIG" | awk '{print $1}')
-    if [ -n "$orig_md5" ] && /bin/dash -n "$RC_ORIG" &&
-        printf '%s\n' "$orig_md5" > "$REC/rc.sysinit.orig.md5.tmp" && sync &&
-        mv -f "$REC/rc.sysinit.orig.md5.tmp" "$REC/rc.sysinit.orig.md5" && sync &&
-        cp -f /tmp/rc.sysinit.recovery "$RC.tmp" && chmod 755 "$RC.tmp" &&
+    if [ -n "$orig_md5" ] && [ -f "$RC_ORIG" ] && [ ! -L "$RC_ORIG" ] &&
+        /bin/dash -n "$RC_ORIG" &&
+        { if [ "$REINSTALL_AFTER_RESTORE" = 1 ]; then
+              # Recheck original pin and stock bytes; never replace the pin.
+              [ -f "$REC/rc.sysinit.orig.md5" ] && [ ! -L "$REC/rc.sysinit.orig.md5" ] &&
+                  [ "$orig_md5" = "$(cat "$REC/rc.sysinit.orig.md5")" ] &&
+                  cmp -s "$RC" "$RC_ORIG"
+          else
+              printf '%s\n' "$orig_md5" > "$REC/rc.sysinit.orig.md5.tmp" && sync &&
+                  mv -f "$REC/rc.sysinit.orig.md5.tmp" "$REC/rc.sysinit.orig.md5" && sync
+          fi; } &&
+        [ ! -L "$RC.tmp" ] && [ ! -d "$RC.tmp" ] &&
+        cp -pf /tmp/rc.sysinit.recovery "$RC.tmp" && chmod 755 "$RC.tmp" &&
         cmp -s /tmp/rc.sysinit.recovery "$RC.tmp" && /bin/dash -n "$RC.tmp" && sync &&
         mv -f "$RC.tmp" "$RC" && sync && cmp -s /tmp/rc.sysinit.recovery "$RC"; then
         rc_ok=1

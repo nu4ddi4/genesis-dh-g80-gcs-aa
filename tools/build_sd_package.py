@@ -662,7 +662,9 @@ def main() -> int:
     args = parser.parse_args()
 
     aa_dpi = None
-    if args.aa_dpi is not None and str(args.aa_dpi).strip().lower() not in ("", "0", "default", "stock", "none"):
+    if args.aa_dpi is not None and str(args.aa_dpi).strip().lower() == "default":
+        aa_dpi = 190
+    elif args.aa_dpi is not None and str(args.aa_dpi).strip().lower() not in ("", "0", "stock", "none"):
         aa_dpi = int(str(args.aa_dpi).strip())
         if not (100 <= aa_dpi <= 260):
             print(f"ERROR: --aa-dpi must be 100..260 (got {aa_dpi})", file=sys.stderr)

@@ -72,7 +72,9 @@ def validate_aa_dpi(value: int | str | None) -> int | None:
     if value is None:
         return None
     s = str(value).strip().lower()
-    if s in ("", "0", "default", "stock", "none"):
+    if s == "default":
+        return 190
+    if s in ("", "0", "stock", "none"):
         return None
     dpi = int(s)
     if not (100 <= dpi <= 260):

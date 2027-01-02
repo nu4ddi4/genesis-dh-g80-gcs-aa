@@ -35,6 +35,9 @@ DUMMY = {
     "libnavi_tbt_guard.so": "5" * 32,
 }
 
+check("native CLI explicit default DPI is 190", bn.validate_aa_dpi("default") == 190)
+check("native CLI omitted DPI stays optional", bn.validate_aa_dpi(None) is None)
+
 for label, render in (
     ("build_sd_package", lambda out: bp.render_install_scripts(REPO, out, DUMMY, aa_dpi=190)),
     ("build_sd_native", lambda out: bn.render_install_scripts(REPO, out, DUMMY, 190, print)),
@@ -43,6 +46,7 @@ for label, render in (
     with tempfile.TemporaryDirectory() as td:
         out = Path(td)
         render(out)
+        check(f"{label}: explicit default DPI is written", (out / "AA_DPI.txt").read_bytes() == b"190\n")
         inst = (out / "install_gcs_v1.sh").read_text(encoding="utf-8")
         DUMMY_VARS = {
             "MD5_G80_OVERLAY_TAR": DUMMY["g80_overlay.tar"],

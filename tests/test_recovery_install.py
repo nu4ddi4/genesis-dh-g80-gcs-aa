@@ -1,5 +1,6 @@
 """Run installer preflight and first staging operation only, with synthetic SD files."""
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -95,10 +96,14 @@ class Startup(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.rc = self.root / "rc.sysinit"
+        self.rc = self.root / "etc/rc.d/rc.sysinit"
+        self.rec = self.root / "usr_data/dh_gcs_recovery"
+        self.sd = self.root / "navi"
+        self.rc.parent.mkdir(parents=True)
+        self.sd.mkdir()
         self.stock = "#!/bin/sh\necho stock\n"
         self.rc.write_text(self.stock)
-        self.backup = self.root / "rc.sysinit.dh_orig"
+        self.backup = self.rc.with_name("rc.sysinit.dh_orig")
         target = self.root / "candidate"
         target.mkdir()
         (target / ".recovery.md5").write_text("fixture\n")
@@ -107,13 +112,13 @@ class Startup(unittest.TestCase):
         helpers = data[data.index("verify_md5()"):data.index("FAIL=0")]
         stage = data[data.index("stage_or_fail()"):data.index("stage_or_fail cp -a /app/.")]
         block = data[data.index("# Step 5:"):]
-        block = block.replace('RC="/etc/rc.d/rc.sysinit"', 'RC="$PWD/rc.sysinit"')
+        block = block.replace('RC="/etc/rc.d/rc.sysinit"', 'RC="$PWD/etc/rc.d/rc.sysinit"')
         block = block.replace("/tmp/rc.sysinit.recovery", "./rc.sysinit.recovery")
         self.script = """
 OUTBASE=$1
 OV=$PWD/overlay
 RECLAIM_KB=0
-REC=$PWD/recovery
+REC=$PWD/usr_data/dh_gcs_recovery
 TARGET=$PWD/candidate
 mount() { :; }
 sync() { :; }
@@ -144,9 +149,104 @@ log() { echo "$1"; }
     def test_nonexecutable_guard_not_armed(self):
         self.assertEqual(self.provision().returncode, 0)
         self.ready.unlink()
-        (self.root / "recovery/boot_recovery.sh").chmod(0o644)
+        (self.rec / "boot_recovery.sh").chmod(0o644)
         self.assertNotEqual(self.provision().returncode, 0)
         self.assertFalse(self.ready.exists())
+
+    def uninstall(self):
+        (self.sd / "UNINSTALL_GCS").touch()
+        result = subprocess.run(["dash", str(INSTALL.with_name("recovery_guard_v1.sh")),
+                                 "--test-root", str(self.root)], capture_output=True, text=True, timeout=15)
+        (self.sd / "UNINSTALL_GCS").unlink()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("factory rc.sysinit restored and verified", result.stderr)
+        self.assertEqual(self.rc.read_text(), self.stock)
+
+    def restored_fixture(self):
+        self.assertEqual(self.provision().returncode, 0)
+        self.ready.unlink()
+        self.uninstall()
+        return self.rc.with_name("rc.sysinit.dh_pre_uninstall")
+
+    def test_install_uninstall_reinstall_uninstall_retains_both_inodes(self):
+        saved = self.restored_fixture()
+        first_inode = saved.stat().st_ino
+        first_bytes = saved.read_bytes()
+        pin = self.rec / "rc.sysinit.orig.md5"
+        verified_pin = pin.read_bytes()
+        pin_stat = pin.stat().st_ino
+        result = self.provision()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertTrue(self.ready.exists())
+        self.assertFalse(saved.exists())
+        archives = list(self.rc.parent.glob("rc.sysinit.dh_pre_uninstall.archive.*"))
+        self.assertEqual(len(archives), 1)
+        archive = archives[0] / "rc.sysinit"
+        self.assertEqual(archive.read_bytes(), first_bytes)
+        self.assertEqual(archive.stat().st_ino, first_inode)
+        self.assertEqual(pin.read_bytes(), verified_pin)
+        self.assertEqual(pin.stat().st_ino, pin_stat)
+        new_inode = self.rc.stat().st_ino
+        self.assertNotEqual(new_inode, first_inode)
+        self.uninstall()
+        self.assertEqual(saved.stat().st_ino, new_inode)
+        self.assertEqual(archive.stat().st_ino, first_inode)
+        self.assertEqual(self.backup.read_text(), self.stock)
+
+    def test_restored_backup_tamper_or_stale_receipt_rejected(self):
+        saved = self.restored_fixture()
+        self.backup.write_text("#!/bin/sh\n# foreign\n")
+        result = self.provision()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.ready.exists())
+        self.assertEqual(self.rc.read_text(), self.stock)
+        self.assertTrue(saved.exists())
+        self.backup.write_text(self.stock)
+        (self.rec / "last_result").unlink()
+        self.assertNotEqual(self.provision().returncode, 0)
+        self.assertFalse(self.ready.exists())
+        self.assertTrue(saved.exists())
+
+    def test_unverified_previous_link_preserves_evidence(self):
+        saved = self.restored_fixture()
+        saved.unlink()
+        saved.write_text("unknown evidence")
+        result = self.provision()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.ready.exists())
+        self.assertEqual(saved.read_text(), "unknown evidence")
+        self.assertEqual(self.rc.read_text(), self.stock)
+
+    def test_cut_after_archive_before_hook_allows_safe_retry(self):
+        saved = self.restored_fixture()
+        archive = self.rc.parent / "rc.sysinit.dh_pre_uninstall.archive.fixture"
+        archive.mkdir()
+        saved.rename(archive / "rc.sysinit")
+        result = self.provision()
+        self.assertEqual(result.returncode, 0, result)
+        self.assertTrue((archive/"rc.sysinit").is_file())
+        self.assertTrue(self.ready.exists())
+
+
+class DpiReinstall(unittest.TestCase):
+    def test_explicit_default_overrides_old_240(self):
+        data = INSTALL.read_text()
+        copy = data[data.index("for cfg in aa_vol.conf aa_dpi.conf; do"):data.index("# Step 2e:")]
+        dpi = data[data.index('for dpif in "$OUTBASE/AA_DPI.txt"'):]
+        dpi = dpi[:dpi.index("\ndone")+5]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ov, candidate, sd = (root/n for n in ("old", "new", "sd"))
+            for folder in (ov, candidate, sd):
+                folder.mkdir()
+            (ov/"aa_dpi.conf").write_text("240\n")
+            (sd/"AA_DPI.txt").write_text("190\n")
+            script = 'OV=$1\nTARGET=$2\nOUTBASE=$3\nstage_or_fail(){ "$@" || exit 1; }\nlog(){ :; }\n'+copy+dpi
+            result = subprocess.run(["dash","-c",script,"fixture",str(ov),str(candidate),str(sd)],
+                                    capture_output=True,text=True,timeout=5)
+            self.assertEqual(result.returncode, 0, result)
+            self.assertEqual((candidate/"aa_dpi.conf").read_text(), "190\n")
+            self.assertEqual((ov/"aa_dpi.conf").read_text(), "240\n")
 
 
 if __name__ == "__main__":

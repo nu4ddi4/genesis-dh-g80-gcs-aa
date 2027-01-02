@@ -320,25 +320,92 @@ entry_cleanup() {
     exit "$entry_rc"
 }
 trap entry_cleanup 0
-for d in /navi /media/front_usb/* /rw_data/media/front_usb/* /media/rear_usb/* /rw_data/media/rear_usb/* /mnt/*; do
-    if [ -f "$d/g80_overlay.tar" ]; then
-        OUTBASE="$d"
-        break
-    fi
-done
+# Resolve the medium from the launcher's own path or an exact mount/path
+# argument. If the OEM launcher copied AppUpgrade to internal storage, only
+# a unique byte-identical active AppUpgrade on eligible mounted media can
+# establish provenance. An overlay archive alone is never evidence.
+looks_like_media_path() {
+    case "$1" in
+        /navi|/navi/*|/media/front_usb|/media/front_usb/*|/media/rear_usb|/media/rear_usb/*|/rw_data/media/front_usb|/rw_data/media/front_usb/*|/rw_data/media/rear_usb|/rw_data/media/rear_usb/*|/mnt|/mnt/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
-if [ -z "$OUTBASE" ]; then
-    for m in $(awk '$3=="vfat"{print $2}' /proc/mounts); do
-        if [ -f "$m/g80_overlay.tar" ]; then
-            OUTBASE="$m"
-            break
+select_request_media() {
+    self_path=$1
+    shift
+    # Physical directory resolution handles relative invocation without
+    # following an AppUpgrade symlink. Only exact mount roots are accepted.
+    self_dir=$(CDPATH= cd -P "$(dirname "$self_path")" 2>/dev/null && pwd -P) || return 1
+    [ -f "$self_path" ] && [ ! -L "$self_path" ] || return 1
+    # Do not split on spaces: a mountpoint may contain them. /proc/mounts
+    # encodes them as \040; tabs/newlines are unsupported, so reject them.
+    media_roots=$(awk '
+        $3=="vfat" || $2=="/navi" ||
+        $2 ~ /^\/(media\/(front_usb|rear_usb)|rw_data\/media\/(front_usb|rear_usb)|mnt)(\/|$)/ {
+            mp=$2
+            if (mp ~ /\\(011|012|134)/) next
+            gsub(/\\040/, " ", mp)
+            if (!seen[mp]++) print mp
+        }
+    ' /proc/mounts) || return 1
+    [ -n "$media_roots" ] || return 1
+    request=
+    matches=0
+    matching_root=
+    while IFS= read -r medium; do
+        [ -n "$medium" ] || continue
+        if [ "$self_dir" = "$medium" ] && [ "$(basename "$self_path")" = AppUpgrade ]; then
+            [ -z "$request" ] || [ "$request" = "$medium" ] || return 1
+            request=$medium
+        fi
+        for arg in "$@"; do
+            # Recognize only explicit exact roots or their canonical entry.
+            # Opaque OEM arguments (e.g. a status or version) are ignored.
+            if [ "$arg" = "$medium" ] || [ "$arg" = "$medium/" ] || [ "$arg" = "$medium/AppUpgrade" ]; then
+                [ -z "$request" ] || [ "$request" = "$medium" ] || return 1
+                request=$medium
+            fi
+        done
+        if [ -f "$medium/AppUpgrade" ] && [ ! -L "$medium/AppUpgrade" ] &&
+            cmp -s "$self_path" "$medium/AppUpgrade"; then
+            matches=$((matches + 1))
+            matching_root=$medium
+        fi
+    done <<EOF_MEDIA_ROOTS
+$media_roots
+EOF_MEDIA_ROOTS
+    # A path on an expected removable-media hierarchy is not a copied
+    # launcher fallback. If it disappeared or was never an exact mounted
+    # request root, stop rather than silently switching to another medium.
+    if looks_like_media_path "$self_dir"; then
+        [ "$request" = "$self_dir" ] || return 1
+    fi
+    for arg in "$@"; do
+        if looks_like_media_path "$arg"; then
+            [ -n "$request" ] &&
+            { [ "$arg" = "$request" ] || [ "$arg" = "$request/" ] ||
+              [ "$arg" = "$request/AppUpgrade" ]; } || return 1
         fi
     done
-fi
+    if [ -n "$request" ]; then
+        # A request referring to a different package must stop, even if
+        # some other card contains a launcher matching the executing file.
+        [ -f "$request/AppUpgrade" ] && [ ! -L "$request/AppUpgrade" ] &&
+            cmp -s "$self_path" "$request/AppUpgrade" || return 1
+        OUTBASE=$request
+    else
+        [ "$matches" = 1 ] || return 1
+        OUTBASE=$matching_root
+    fi
+    [ -f "$OUTBASE/g80_overlay.tar" ] && [ ! -L "$OUTBASE/g80_overlay.tar" ] || return 1
+    return 0
+}
 
-if [ -z "$OUTBASE" ]; then
+select_request_media "$0" "$@" || {
+    echo "FATAL: update-request medium missing, mismatched or ambiguous; no media modified" >&2
     exit 1
-fi
+}
 
 SD_INITIAL_MODE=$(sd_mount_mode) || {
     echo "FATAL: SD mountpoint not verified: $OUTBASE" >&2
