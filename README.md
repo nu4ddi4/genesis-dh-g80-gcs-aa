@@ -85,7 +85,7 @@ genesis-dh-g80-gcs-aa/
 
 **개발판 주의:** 이 경로는 PC 패키지 준비 전용입니다. 실차 설치·복구 승인이 아니며 순정 SD와 공식 다운로드를 별도로 보존하세요. 빌드 중에는 입력 변경을 막고, 창 닫기는 확인합니다(기본값은 계속 기다리기). 검증 후 이동이 실패하면 보존 경로를 안내합니다. 기존 SD 점검과 로그 수집 기능은 유지됩니다.
 
-포크 자체 버전은 CalVer YY.M.N (현재 개발판 27.1.1), upstream 기준은 emrdole-kr v1.2.3으로 별도 표기합니다. 온라인 업데이트 개발판은 [동의 기반 업데이트 안내](docs/BUILDER_ONLINE_UPDATE.md)를 확인하세요. Windows 실제 EXE 교체 시험은 아직 수행하지 않았으며, 릴리스 발행 및 차량 검증과 별개입니다.
+포크 자체 버전은 CalVer YY.M.N (현재 개발판 27.1.2), upstream 기준은 emrdole-kr v1.2.3으로 별도 표기합니다. 온라인 업데이트 개발판은 [동의 기반 업데이트 안내](docs/BUILDER_ONLINE_UPDATE.md)를 확인하세요. Windows 실제 EXE 교체 시험은 아직 수행하지 않았으며, 릴리스 발행 및 차량 검증과 별개입니다.
 
 *(Python 소스에서 직접 실행하려면 `pip install cryptography` 후 `python tools/gui_builder.py` 또는 `python tools/build_sd_native.py --g80-dir <경로> --bridge-dir <브릿지폴더> --aa-dpi 190`을 실행하세요.)*
 
