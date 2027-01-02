@@ -28,8 +28,9 @@ if str(SCRIPT_DIR) not in sys.path:
 from build_sd_native import run_build  # noqa: E402
 from builder_workflow import (  # noqa: E402
     VerifiedPackagePublishError, build_verified_package, select_firmware, validate_output_parent,
+    SDMarkerSnapshot, get_sd_marker_state, set_sd_marker,
 )
-from collect_logs import check_sd_card, collect_bug_report_zip, create_gcs_diag_marker  # noqa: E402
+from collect_logs import check_sd_card, collect_bug_report_zip  # noqa: E402
 from builder_updater import (  # noqa: E402
     __version__, UPSTREAM_BASE, check_for_update, can_auto_update, prepare_update, launch_update_helper,
     discard_prepared_update, ReleaseInfo, PreparedUpdate, run_apply_update, signal_update_started,
@@ -37,6 +38,15 @@ from builder_updater import (  # noqa: E402
 
 APP_TITLE = f"제네시스 DH 안드로이드 오토 · SD 패키지 준비 (v{__version__} 개발판)"
 GITHUB_ISSUES_URL = "https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/issues/new/choose"
+
+SD_MARKER_ROWS = (
+    ("DISABLE_GCS", "다음 부팅에 GCS를 비활성화하고 임시 순정 부팅을 요청", True),
+    ("UNINSTALL_GCS", "다음 부팅에 순정 시작 파일 복원을 요청 (완전 복원)", True),
+    ("RESET_GCS_WATCHDOG", "부팅 실패 카운터 초기화 요청 (1회성)", False),
+    ("KEEP_INSTALLER", "검증 성공 뒤에도 설치 트리거를 유지하여 SD 재사용", True),
+    ("GCS_DIAG", "다음 진단 시점의 상태 스냅샷을 SD에 기록하도록 요청", False),
+)
+
 
 DPI_PRESETS: list[tuple[str, int | None]] = [
     ("190 (패치 기본값 — 추천)", None),
@@ -72,6 +82,9 @@ class BuilderApp(tk.Tk):
 
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
         self._running = False
+        self._sd_busy = False
+        self._sd_writing = False
+        self._sd_snapshot: SDMarkerSnapshot | None = None
         self._update_checking = False
         self._update_downloading = False
         self._update_applying = False
@@ -95,6 +108,9 @@ class BuilderApp(tk.Tk):
         self.g80_check_var = tk.StringVar(value="")
         self.preserved_var = tk.StringVar(value="")
         self.update_status_var = tk.StringVar(value=f"현재 v{__version__}")
+        self.sd_var = tk.StringVar()
+        self.sd_status_var = tk.StringVar(value="차량용 SD 카드 최상위 경로를 선택하세요.")
+        self._sd_marker_vars = {name: tk.StringVar(value="—") for name, _, _ in SD_MARKER_ROWS}
 
         self._build_ui()
         threading.Thread(target=self._validation_worker, daemon=True).start()
@@ -105,8 +121,14 @@ class BuilderApp(tk.Tk):
         self.after(750, lambda: self._begin_update_check(manual=False))
 
     def _build_ui(self) -> None:
-        container = ttk.Frame(self, padding=12)
-        container.pack(fill="both", expand=True)
+        # Separate tabs keep all five marker rows visible without squeezing
+        # package build controls or the log view on small laptop displays.
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill="both", expand=True)
+        container = ttk.Frame(notebook, padding=12)
+        sd_page = ttk.Frame(notebook, padding=12)
+        notebook.add(container, text="PC 패키지 생성")
+        notebook.add(sd_page, text="SD 마커 관리")
 
         # Header
         hdr = ttk.Label(
@@ -197,19 +219,159 @@ class BuilderApp(tk.Tk):
         self.log_box = scrolledtext.ScrolledText(container, height=12, state="disabled", font=("Consolas", 9))
         self.log_box.pack(fill="both", expand=True)
 
-        # Section 4: Bug Report & Diagnostic Logs
-        f4 = ttk.LabelFrame(container, text="4. SD 점검 · 버그 제보 및 진단 로그 (선택)", padding=8)
-        f4.pack(fill="x", pady=(8, 0))
-        self.check_btn = ttk.Button(f4, text="SD 읽기 전용 점검", command=self._check_sd_card)
-        self.diag_btn = ttk.Button(f4, text="진단 마커 만들기", command=self._create_diag_marker)
-        self.logs_btn = ttk.Button(f4, text="로그 ZIP 만들기", command=self._collect_logs)
-        for btn in (self.check_btn, self.diag_btn, self.logs_btn):
-            btn.pack(side="left", padx=3)
-        ttk.Button(f4, text="GitHub 제보", command=lambda: webbrowser.open(GITHUB_ISSUES_URL)).pack(side="left", padx=3)
         self._mutable_controls = [self.source_entry, self.source_btn, self.output_entry,
-                                  self.output_btn, self.dpi_combo, self.custom_spin,
-                                  self.check_btn, self.diag_btn, self.logs_btn]
+                                  self.output_btn, self.dpi_combo, self.custom_spin]
+        self._build_sd_ui(sd_page)
 
+    def _build_sd_ui(self, parent) -> None:
+        ttk.Label(parent, text="SD 마커 관리", font=("Segoe UI", 14, "bold")).pack(anchor="w", pady=(0, 6))
+        ttk.Label(parent, text="PC에서 선택한 카드에 마커 파일만 작성합니다. 차량에서 직접 복구·설치를 실행하지 않습니다.",
+                  wraplength=680, foreground="#555555").pack(anchor="w", pady=(0, 8))
+        path_frame = ttk.LabelFrame(parent, text="대상 SD · 최상위 경로", padding=8)
+        path_frame.pack(fill="x", pady=(0, 8))
+        path_row = ttk.Frame(path_frame)
+        path_row.pack(fill="x")
+        ttk.Entry(path_row, textvariable=self.sd_var, state="readonly").pack(side="left", fill="x", expand=True)
+        self.sd_choose_btn = ttk.Button(path_row, text="SD 선택…", command=self._browse_sd)
+        self.sd_choose_btn.pack(side="left", padx=6)
+        self.sd_refresh_btn = ttk.Button(path_row, text="새로 고침", command=self._refresh_sd_state, state="disabled")
+        self.sd_refresh_btn.pack(side="left")
+        ttk.Label(path_frame, textvariable=self.sd_status_var, wraplength=680).pack(anchor="w", pady=(8, 0))
+        markers = ttk.LabelFrame(parent, text="현재 마커 · 생성 / 해제", padding=8)
+        markers.pack(fill="x", pady=(0, 8))
+        markers.columnconfigure(0, weight=1)
+        self._sd_marker_buttons = {}
+        for index, (name, description, can_clear) in enumerate(SD_MARKER_ROWS):
+            row = index * 2
+            ttk.Label(markers, text=name, font=("Segoe UI", 10, "bold")).grid(row=row, column=0, sticky="w", pady=(6, 0))
+            ttk.Label(markers, textvariable=self._sd_marker_vars[name], width=11).grid(row=row, column=1, padx=4, sticky="w")
+            on = ttk.Button(markers, text="진단 마커 만들기" if name == "GCS_DIAG" else "생성",
+                            command=self._create_diag_marker if name == "GCS_DIAG" else lambda n=name: self._change_sd_marker(n, True),
+                            state="disabled")
+            on.grid(row=row, column=2, padx=4, sticky="ew")
+            off = None
+            if can_clear:
+                off = ttk.Button(markers, text="해제", command=lambda n=name: self._change_sd_marker(n, False), state="disabled")
+                off.grid(row=row, column=3, padx=4, sticky="ew")
+            ttk.Label(markers, text=description, foreground="#555555", wraplength=650).grid(
+                row=row+1, column=0, columnspan=4, sticky="w", pady=(0, 4))
+            self._sd_marker_buttons[name] = (on, off)
+            if name == "GCS_DIAG":
+                self.diag_btn = on
+        ttk.Label(parent, text="UNINSTALL_GCS는 다음 부팅에 복원을 요청합니다. 차량 정차 후 복구 안내를 확인하고 사용하세요.",
+                  wraplength=680, foreground="#a33b00").pack(anchor="w", pady=(4, 6))
+        checks = ttk.LabelFrame(parent, text="SD 읽기 전용 점검 · 진단 로그", padding=8)
+        checks.pack(fill="x")
+        self.check_btn = ttk.Button(checks, text="SD 읽기 전용 점검", command=self._check_sd_card)
+        self.logs_btn = ttk.Button(checks, text="로그 ZIP 만들기", command=self._collect_logs)
+        for btn in (self.check_btn, self.logs_btn):
+            btn.pack(side="left", padx=3)
+        ttk.Button(checks, text="GitHub 제보", command=lambda: webbrowser.open(GITHUB_ISSUES_URL)).pack(side="left", padx=3)
+        self._sync_sd_controls()
+
+    def _sync_sd_controls(self) -> None:
+        available = not (self._running or self._update_downloading or self._sd_busy)
+        self.sd_choose_btn.configure(state="normal" if available else "disabled")
+        selected = bool(self.sd_var.get().strip())
+        for button in (self.sd_refresh_btn, self.check_btn, self.logs_btn):
+            button.configure(state="normal" if available and selected else "disabled")
+        snapshot = self._sd_snapshot
+        writable = available and snapshot is not None and snapshot.writable
+        for name, (on, off) in self._sd_marker_buttons.items():
+            state = snapshot.states.get(name, "blocked") if snapshot is not None else "blocked"
+            on.configure(state="normal" if writable and state == "inactive" else "disabled")
+            if off is not None:
+                off.configure(state="normal" if writable and state == "active" else "disabled")
+
+    def _browse_sd(self) -> None:
+        if self._running or self._update_downloading or self._sd_busy:
+            return
+        chosen = filedialog.askdirectory(title="Genesis DH 차량용 SD 카드 최상위 선택", mustexist=True)
+        if chosen:
+            self.sd_var.set(chosen)
+            self._refresh_sd_state()
+
+    def _refresh_sd_state(self) -> None:
+        if self._running or self._update_downloading or self._sd_busy or not self.sd_var.get().strip():
+            return
+        selected = self.sd_var.get()
+        self._sd_snapshot = None
+        for var in self._sd_marker_vars.values():
+            var.set("확인 중…")
+        self.sd_status_var.set("선택한 SD 경로와 마커 상태 확인 중…")
+        self._begin_sd_job(False)
+        def worker() -> None:
+            try:
+                self._events.put(("sd_job", (get_sd_marker_state(selected), None, None)))
+            except Exception as exc:
+                self._events.put(("sd_job", (None, str(exc), None)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _begin_sd_job(self, writing: bool) -> None:
+        self._sd_busy = True
+        self._sd_writing = writing
+        self.build_btn.configure(state="disabled")
+        self._sync_update_controls()
+        self._sync_sd_controls()
+
+    def _finish_sd_job(self, snapshot: SDMarkerSnapshot | None, error: str | None, action: str | None) -> None:
+        self._sd_busy = self._sd_writing = False
+        self._sd_snapshot = snapshot
+        if snapshot is None:
+            for var in self._sd_marker_vars.values():
+                var.set("확인 불가")
+            self.sd_status_var.set(error or "SD 상태 확인 실패")
+            # A failed write never silently refreshes to a possibly swapped card.
+            if action:
+                messagebox.showerror("SD 마커 작업 실패", f"{error}\n\n카드와 마커 상태를 다시 확인하세요.")
+        else:
+            self.sd_var.set(str(snapshot.root))
+            hint = f"확인된 SD: {snapshot.root} · " + ("마커 변경 가능" if snapshot.writable else "읽기 전용 / 변경 불가")
+            blocked = [f"{name}: {snapshot.details.get(name, '파일 상태 확인 필요')}"
+                       for name, state in snapshot.states.items() if state == "blocked"]
+            if blocked:
+                hint += "\n" + " · ".join(blocked)
+            self.sd_status_var.set(hint)
+            for name, var in self._sd_marker_vars.items():
+                var.set({"active": "있음", "inactive": "없음", "blocked": "확인 필요"}.get(snapshot.states.get(name), "확인 불가"))
+            if action:
+                self._append_log(f"[SD MARKER] {action} · {snapshot.root}")
+                if action.startswith("GCS_DIAG"):
+                    messagebox.showinfo("GCS_DIAG 생성 완료", "진단 요청 마커를 생성했습니다. 안전하게 정차한 상태에서 증상을 재현한 뒤 로그 ZIP을 수집하세요.")
+        self._sync_sd_controls()
+        self._validate_g80_hint()
+        self._sync_update_controls()
+        self._offer_pending_release()
+
+    def _change_sd_marker(self, name: str, enabled: bool) -> None:
+        snapshot = self._sd_snapshot
+        can_clear = {row[0]: row[2] for row in SD_MARKER_ROWS}
+        if name not in can_clear or (not enabled and not can_clear[name]):
+            return
+        if self._running or self._update_downloading or self._sd_busy or snapshot is None or not snapshot.writable:
+            return
+        if snapshot.states.get(name) != ("inactive" if enabled else "active"):
+            return
+        # Keep the specific target identity captured before the dialog. The
+        # backend rechecks it after consent and rejects a removed/swapped SD.
+        if name == "UNINSTALL_GCS" and enabled:
+            if not messagebox.askyesno("완전 순정 복원 요청", f"대상: {snapshot.root}\n\nUNINSTALL_GCS를 생성하면 다음 차량 부팅 때 순정 시작 파일 복원을 요청합니다. 실차 복원은 여기에서 실행하지 않습니다. 계속할까요?", default=messagebox.NO):
+                return
+        elif name in ("RESET_GCS_WATCHDOG", "GCS_DIAG") and enabled:
+            if not messagebox.askyesno("SD 마커 생성", f"대상: {snapshot.root}\n\n{name} 마커를 생성할까요? 정차 상태에서만 차량을 확인하세요.", default=messagebox.NO):
+                return
+        elif name in ("DISABLE_GCS", "UNINSTALL_GCS") and not enabled:
+            if not messagebox.askyesno("순정 부팅/복원 요청 해제", f"대상: {snapshot.root}\n\n{name} 마커를 해제할까요? 다음 차량 부팅 시 해당 순정 요청이 취소됩니다.", default=messagebox.NO):
+                return
+        action = f"{name} {'생성' if enabled else '해제'}"
+        self.sd_status_var.set(f"{action} 중…")
+        self._begin_sd_job(True)
+        def worker() -> None:
+            try:
+                self._events.put(("sd_job", (set_sd_marker(snapshot, name, enabled), None, action)))
+            except Exception as exc:
+                self._events.put(("sd_job", (None, str(exc), action)))
+        threading.Thread(target=worker, daemon=True).start()
 
     def _browse_g80(self) -> None:
         chosen = filedialog.askdirectory(title="GENESIS_G80_2018_DIS_GCS 폴더 선택")
@@ -222,8 +384,8 @@ class BuilderApp(tk.Tk):
             self.out_var.set(chosen)
 
     def _check_sd_card(self) -> None:
-        sd = filedialog.askdirectory(title="점검할 Genesis DH SD 카드 최상위 폴더 선택")
-        if not sd:
+        sd = self.sd_var.get()
+        if not sd or self._sd_busy:
             return
         try:
             ok, lines = check_sd_card(Path(sd))
@@ -238,29 +400,11 @@ class BuilderApp(tk.Tk):
             messagebox.showwarning("SD 카드 점검 주의/오류", report)
 
     def _create_diag_marker(self) -> None:
-        sd = filedialog.askdirectory(title="GCS_DIAG 파일을 만들 SD 카드 최상위 폴더 선택")
-        if not sd:
-            return
-        try:
-            ok, lines = check_sd_card(Path(sd))
-            if not ok:
-                messagebox.showwarning("SD 점검 필요", "\n".join(lines))
-                return
-            if not messagebox.askyesno("진단 파일 생성", "선택한 SD에 GCS_DIAG 파일 하나를 생성합니다. 계속할까요?"):
-                return
-            marker = create_gcs_diag_marker(Path(sd))
-            self._append_log(f"[DIAG] 생성됨: {marker}")
-            messagebox.showinfo(
-                "GCS_DIAG 생성 완료",
-                f"SD 카드에 진단 마커가 생성되었습니다:\n{marker}\n\n"
-                "안전하게 정차한 상태에서 가능한 증상만 재현한 뒤 PC로 돌아와 [버그 로그 묶기 (.zip)]를 실행해 주세요.",
-            )
-        except Exception as exc:
-            messagebox.showerror("GCS_DIAG 생성 실패", str(exc))
+        self._change_sd_marker("GCS_DIAG", True)
 
     def _collect_logs(self) -> None:
-        sd = filedialog.askdirectory(title="로그를 수집할 차량 SD 카드 최상위 폴더 선택")
-        if not sd:
+        sd = self.sd_var.get()
+        if not sd or self._sd_busy:
             return
         try:
             base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path.cwd()
@@ -301,7 +445,7 @@ class BuilderApp(tk.Tk):
 
     def _validate_g80_hint(self) -> None:
         """Debounce edits and avoid filesystem calls on Tk's event thread."""
-        if self._running or self._update_downloading:
+        if self._running or self._update_downloading or self._sd_busy:
             return
         self._cancel_validation()
         self.build_btn.configure(state="disabled")
@@ -317,7 +461,7 @@ class BuilderApp(tk.Tk):
 
     def _queue_validation(self) -> None:
         self._validation_after = None
-        if self._running or self._update_downloading:
+        if self._running or self._update_downloading or self._sd_busy:
             return
         request = (self._validation_generation, self.g80_var.get(), self.out_var.get())
         # Keep only the newest waiting request. One daemon worker is sufficient
@@ -342,7 +486,7 @@ class BuilderApp(tk.Tk):
             self._events.put(("validation", (generation, ok, hint)))
 
     def _apply_validation(self, generation: int, ok: bool, hint: str) -> None:
-        if self._running or self._update_downloading or generation != self._validation_generation:
+        if self._running or self._update_downloading or self._sd_busy or generation != self._validation_generation:
             return
         self.g80_hint.configure(foreground="#0a7d32" if ok else "#a33b00")
         self.g80_check_var.set(hint)
@@ -363,6 +507,7 @@ class BuilderApp(tk.Tk):
         else:
             self._validate_g80_hint()
         self._sync_update_controls()
+        self._sync_sd_controls()
 
     def _open_last_output(self) -> None:
         if self._last_output is not None:
@@ -378,6 +523,9 @@ class BuilderApp(tk.Tk):
             open_folder(self._last_preserved_output)
 
     def _on_close(self) -> None:
+        if self._sd_writing:
+            if not messagebox.askyesno("SD 마커 작업 중 · 종료?", "SD 쓰기가 진행 중입니다. 작업 완료 후 종료하는 것을 권장합니다. 응답이 멈춘 경우만 종료하고 마커 상태를 다시 확인하세요. 종료할까요?", default=messagebox.NO):
+                return
         if self._update_applying:
             messagebox.showinfo("업데이트 준비 중", "안전한 교체 도우미 시작을 확인 중입니다. 잠시 기다려 주세요.")
             return
@@ -412,7 +560,7 @@ class BuilderApp(tk.Tk):
         self.log_box.configure(state="disabled")
 
     def _start_build(self) -> None:
-        if self._running or self._update_downloading:
+        if self._running or self._update_downloading or self._sd_busy:
             return
         try:
             # Snapshot only strings here; verify again in the build thread.
@@ -450,11 +598,11 @@ class BuilderApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _sync_update_controls(self) -> None:
-        busy = self._running or self._update_checking or self._update_downloading
+        busy = self._running or self._update_checking or self._update_downloading or self._sd_busy
         self.update_btn.configure(state="disabled" if busy else "normal")
 
     def _manual_update_check(self) -> None:
-        if self._running or self._update_downloading or self._update_checking:
+        if self._running or self._update_downloading or self._update_checking or self._sd_busy:
             return
         self._begin_update_check(manual=True)
 
@@ -481,18 +629,18 @@ class BuilderApp(tk.Tk):
         if error is not None:
             # Startup check is best-effort: no dialog or error state on failure.
             self.update_status_var.set(f"현재 v{__version__}" + (" · 확인 실패" if manual else ""))
-            if manual and not self._running:
+            if manual and not self._running and not self._sd_busy:
                 messagebox.showwarning("업데이트 확인 실패", "네트워크 또는 GitHub 상태를 확인하세요. 기존 빌더는 그대로 사용할 수 있습니다.")
             return
         if release is None:
             self._pending_release = None
             self.update_status_var.set(f"현재 v{__version__} · 새 안정 버전 없음")
-            if manual and not self._running:
+            if manual and not self._running and not self._sd_busy:
                 messagebox.showinfo("업데이트 확인", "새 안정 버전이 없습니다.")
             return
         self._last_update_release = release
         self.update_status_var.set(f"현재 v{__version__} · 새 버전 v{release.version}")
-        if self._running or self._update_downloading:
+        if self._running or self._update_downloading or self._sd_busy:
             if release.version not in self._offered_versions:
                 self._pending_release = release
             return
@@ -500,14 +648,14 @@ class BuilderApp(tk.Tk):
             self._offer_release(release)
 
     def _offer_pending_release(self) -> None:
-        if self._running or self._update_downloading:
+        if self._running or self._update_downloading or self._sd_busy:
             return
         release, self._pending_release = self._pending_release, None
         if release is not None and release.version not in self._offered_versions:
             self._offer_release(release)
 
     def _offer_release(self, release: ReleaseInfo) -> None:
-        if self._running or self._update_downloading:
+        if self._running or self._update_downloading or self._sd_busy:
             if release.version not in self._offered_versions:
                 self._pending_release = release
             return
@@ -546,6 +694,7 @@ class BuilderApp(tk.Tk):
             self._update_applying = False
             self._validate_g80_hint()
         self._sync_update_controls()
+        self._sync_sd_controls()
 
     def _handle_prepared_update(self, prepared: PreparedUpdate) -> None:
         self.update_status_var.set("새 EXE SHA-256 검증 완료 · 교체 확인 대기")
@@ -583,7 +732,9 @@ class BuilderApp(tk.Tk):
                 kind, payload = self._events.get_nowait()
             except queue.Empty:
                 break
-            if kind == "update_check_result":
+            if kind == "sd_job":
+                self._finish_sd_job(*payload)
+            elif kind == "update_check_result":
                 self._handle_update_check(*payload)
             elif kind == "update_prepared":
                 self._handle_prepared_update(payload)
