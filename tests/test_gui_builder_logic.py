@@ -88,6 +88,22 @@ class GuiLogicTests(unittest.TestCase):
             a.destroy.assert_called_once()
         self.assertEqual(a._validation_generation, 1)
 
+    def test_verified_staging_remains_reopenable_after_popup(self):
+        a = self.app
+        a._last_output = Path("older-completed")
+        a._last_preserved_output = None
+        a.preserved_var = Mock()
+        a.preserved_btn = Mock()
+        saved = Path("packages/.building_verified")
+        a._remember_preserved_output(saved)
+        self.assertEqual(a._last_preserved_output, saved)
+        self.assertEqual(a._last_output, Path("older-completed"))
+        self.assertIn(str(saved), a.preserved_var.set.call_args.args[0])
+        a.preserved_btn.configure.assert_called_once_with(state="normal")
+        with patch.object(gui, "open_folder") as opened:
+            a._open_preserved_output()
+            opened.assert_called_once_with(saved)
+
 
 if __name__ == "__main__":
     unittest.main()

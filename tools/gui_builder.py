@@ -71,6 +71,7 @@ class BuilderApp(tk.Tk):
         self._validation_generation = 0
         self._validation_requests: queue.Queue[tuple[int, str, str]] = queue.Queue(maxsize=1)
         self._last_output: Path | None = None
+        self._last_preserved_output: Path | None = None
         self._mutable_controls: list[ttk.Widget] = []
         documents = Path.home() / "Documents"
         default_out = (documents if documents.is_dir() else Path.home()) / "GenesisDH_packages"
@@ -81,6 +82,7 @@ class BuilderApp(tk.Tk):
         self.dpi_label_var = tk.StringVar(value=DPI_PRESETS[0][0])  # Default: 190 patch default
         self.custom_dpi_var = tk.StringVar(value="190")
         self.g80_check_var = tk.StringVar(value="")
+        self.preserved_var = tk.StringVar(value="")
 
         self._build_ui()
         threading.Thread(target=self._validation_worker, daemon=True).start()
@@ -163,8 +165,11 @@ class BuilderApp(tk.Tk):
         self.build_btn.pack(side="left")
         self.open_btn = ttk.Button(act, text="완성 폴더 열기", command=self._open_last_output, state="disabled")
         self.open_btn.pack(side="left", padx=8)
+        self.preserved_btn = ttk.Button(act, text="보존 검증본 열기", command=self._open_preserved_output, state="disabled")
+        self.preserved_btn.pack(side="left", padx=4)
         ttk.Button(act, text="복구 안내", command=self._show_recovery).pack(side="left", padx=4)
         ttk.Label(container, textvariable=self.status_var, wraplength=680).pack(anchor="w", pady=(0, 4))
+        ttk.Label(container, textvariable=self.preserved_var, foreground="#a33b00", wraplength=680).pack(anchor="w")
 
         self.progress = ttk.Progressbar(container, maximum=100, mode="determinate")
         self.progress.pack(fill="x", pady=(0, 8))
@@ -332,6 +337,7 @@ class BuilderApp(tk.Tk):
         self.dpi_combo.configure(state="disabled" if running else "readonly")
         self._toggle_custom_dpi()
         self.open_btn.configure(state="normal" if not running and self._last_output else "disabled")
+        self.preserved_btn.configure(state="normal" if not running and self._last_preserved_output else "disabled")
         if running:
             self.build_btn.configure(state="disabled")
         else:
@@ -340,6 +346,15 @@ class BuilderApp(tk.Tk):
     def _open_last_output(self) -> None:
         if self._last_output is not None:
             open_folder(self._last_output)
+
+    def _remember_preserved_output(self, path: Path) -> None:
+        self._last_preserved_output = path
+        self.preserved_var.set(f"최근 보존 검증본: {path}")
+        self.preserved_btn.configure(state="disabled" if self._running else "normal")
+
+    def _open_preserved_output(self) -> None:
+        if self._last_preserved_output is not None:
+            open_folder(self._last_preserved_output)
 
     def _on_close(self) -> None:
         if self._running:
@@ -436,12 +451,13 @@ class BuilderApp(tk.Tk):
                     "완성 폴더를 열까요?"):
                     self._open_last_output()
             elif kind == "publish_error":
+                self._remember_preserved_output(payload.staging)
                 self._set_running(False)
                 self.status_var.set("23/23 검증 완료 · 폴더 이동 실패, 검증본 보존")
                 self._append_log(f"\n[PUBLISH ERROR] {payload}")
                 if messagebox.askyesno("검증본 보존됨",
                     f"{payload}\n\n이것은 실차 설치 승인이 아닙니다. 검증본 폴더를 열까요?"):
-                    open_folder(payload.staging)
+                    self._open_preserved_output()
             elif kind == "error":
                 self._set_running(False)
                 self.status_var.set("생성 실패 · 완성본으로 저장하지 않았습니다")
