@@ -128,7 +128,7 @@ from dataclasses import dataclass
 import stat
 
 SD_MARKER_NAMES = ("DISABLE_GCS_ONCE", "DISABLE_GCS", "UNINSTALL_GCS", "RESET_GCS_WATCHDOG", "GCS_DIAG", "KEEP_INSTALLER")
-SD_CLEARABLE_MARKERS = frozenset(("DISABLE_GCS_ONCE", "DISABLE_GCS", "UNINSTALL_GCS", "KEEP_INSTALLER"))
+SD_CLEARABLE_MARKERS = frozenset(("DISABLE_GCS_ONCE", "DISABLE_GCS", "UNINSTALL_GCS", "KEEP_INSTALLER", "GCS_DIAG"))
 _SD_MARKER_BYTES = {name: b"DIAG\n" if name == "GCS_DIAG" else b"" for name in SD_MARKER_NAMES}
 
 
@@ -718,7 +718,7 @@ def copy_verified_package_to_sd(package: Path, target: SDWriteTarget, *, progres
     current = inspect_sd_write_target(target.root)
     if current.kind != target.kind or current.volume_serial != target.volume_serial:
         raise ValueError("SD 종류가 변경되었습니다. 다시 선택하세요.")
-    progress(0, "PC 패키지 다시 검증")
+    progress(0, "PC 패키지 무결성 검증")
     source = _sd_package_hashes(package)
     entries = _sd_root_entries(target.root)
     old = {}
@@ -828,9 +828,9 @@ def copy_verified_package_to_sd(package: Path, target: SDWriteTarget, *, progres
                         raise ValueError(f"재사용 파일이 변경되었습니다: {keep}")
             _sd_move(stage/name, target.root/name, target)
             published.append(name)
-            if _sd_hash(target.root/name) != source[name]:
-                raise ValueError(f"최종 검증 실패: {name}")
         _sd_write_recheck(target)
+        # Single full verification after all moves: every published and reused
+        # file must match its verified source digest before the card is usable.
         for name, digest in source.items():
             if _sd_hash(target.root/name) != digest:
                 raise ValueError(f"최종 재검증 실패: {name}")

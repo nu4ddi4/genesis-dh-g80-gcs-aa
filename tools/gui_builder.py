@@ -36,7 +36,7 @@ from collect_logs import check_sd_card, collect_bug_report_zip  # noqa: E402
 from builder_updater import (  # noqa: E402
     __version__, UPSTREAM_BASE, RELEASES_URL, check_for_update, ReleaseInfo,
 )
-APP_TITLE = f"제네시스 DH 안드로이드 오토 설치 도우미 (v{__version__})"
+APP_TITLE = "제네시스 DH 안드로이드 오토 설치 도우미"
 GITHUB_ISSUES_URL = "https://github.com/emrdole-kr/genesis-dh-g80-gcs-aa/issues/new/choose"
 
 SD_MARKER_ROWS = (
@@ -45,36 +45,35 @@ SD_MARKER_ROWS = (
     ("UNINSTALL_GCS", "다음 부팅에 순정 시작 파일 복원을 요청 (완전 복원)", True),
     ("RESET_GCS_WATCHDOG", "부팅 실패 카운터 초기화 요청 (1회성)", False),
     ("KEEP_INSTALLER", "검증 성공 뒤에도 설치 트리거를 유지하여 SD 재사용", True),
-    ("GCS_DIAG", "다음 진단 시점의 상태 스냅샷을 SD에 기록하도록 요청", False),
+    ("GCS_DIAG", "다음 진단 시점의 상태 스냅샷을 SD에 기록하도록 요청", True),
 )
 
 
 DPI_PRESETS: list[tuple[str, int | None]] = [
-    ("190 — 추천 (아이콘·글자가 시원해요)", None),
-    ("240 — 원래 크기처럼 크게 보여요", 240),
-    ("200 — 조금 더 크게", 200),
-    ("180 — 여유 있게", 180),
-    ("160 — 넓은 분할 화면", 160),
-    ("140 — 더 넓게", 140),
-    ("120 — 아주 넓게 (글씨가 작아요)", 120),
+    ("190 — 권장", None),
+    ("240 — 원래 크기", 240),
+    ("200 — 크게", 200),
+    ("180 — 약간 크게", 180),
+    ("160 — 분할 화면", 160),
+    ("140 — 넓게", 140),
+    ("120 — 최대로 넓게", 120),
     ("직접 입력 (100~260)", -1),
 ]
 
 MARKER_LABELS = {
-    "DISABLE_GCS_ONCE": "1회성 순정 부팅(자동 소모)",
-    "DISABLE_GCS": "임시 순정 모드",
+    "DISABLE_GCS_ONCE": "1회성 순정 부팅 (자동 소모)",
+    "DISABLE_GCS": "임시 순정 모드 (지속형)",
     "UNINSTALL_GCS": "완전 복원",
     "RESET_GCS_WATCHDOG": "부팅 실패 횟수 초기화",
-    "KEEP_INSTALLER": "설치 파일 남겨 두기",
-    "GCS_DIAG": "진단 기록 남기기",
+    "KEEP_INSTALLER": "설치 파일 유지",
+    "GCS_DIAG": "진단 로그 기록",
 }
 BADGE_CLEAN = "처음 쓰는 순정 SD"
-BADGE_INSTALLED = "이미 설치 파일이 들어 있어요"
-BADGE_TEMP_STOCK = "임시 순정 모드가 켜져 있어요"
-BADGE_FULL_RESTORE = "완전 복원 요청이 켜져 있어요"
+BADGE_INSTALLED = "설치 파일 있음"
+BADGE_TEMP_STOCK = "임시 순정 모드 켜짐"
+BADGE_FULL_RESTORE = "완전 복원 요청"
 # In-car flow shown when one-shot stock reboot (DISABLE_GCS_ONCE) is prepared.
-ONE_SHOT_FLOW = ("1. 카드 꽂고 시동 켜기(1회 순정 부팅, 마커 자동 소모) → "
-                 "2. 업데이트 누르기 → 3. 시동 껐다 켜기(새 G80 부팅)")
+ONE_SHOT_FLOW = "1. SD 꽂고 시동 (1회 순정 부팅) → 2. [업데이트] 실행 → 3. 재시동 (새 G80 적용)"
 
 
 def open_folder(path: Path) -> None:
@@ -122,7 +121,7 @@ class BuilderApp(tk.Tk):
         self.custom_dpi_var = tk.StringVar(value="190")
         self.g80_check_var = tk.StringVar(value="")
         self.preserved_var = tk.StringVar(value="")
-        self.update_status_var = tk.StringVar(value=f"현재 v{__version__}")
+        self.update_status_var = tk.StringVar(value="")
         self.sd_var = tk.StringVar()
         self.sd_status_var = tk.StringVar(value="차량용 SD 카드 최상위 경로를 선택하세요.")
         self._sd_marker_vars = {name: tk.StringVar(value="—") for name, _, _ in SD_MARKER_ROWS}
@@ -471,8 +470,10 @@ class BuilderApp(tk.Tk):
                 var.set({"active": "있음", "inactive": "없음", "blocked": "확인 필요"}.get(snapshot.states.get(name), "확인 불가"))
             if action:
                 self._append_log(f"[SD MARKER] {action} · {snapshot.root}")
-                if action.startswith("GCS_DIAG"):
-                    messagebox.showinfo("GCS_DIAG 생성 완료", "진단 요청 마커를 생성했습니다. 안전하게 정차한 상태에서 증상을 재현한 뒤 로그 ZIP을 수집하세요.")
+                if action == "GCS_DIAG 생성":
+                    messagebox.showinfo("진단 로그 기록 켜짐", "정차 중 증상을 재현한 뒤 진단 로그 ZIP을 수집하세요.")
+                elif action == "GCS_DIAG 해제":
+                    messagebox.showinfo("진단 로그 기록 꺼짐", "SD에서 GCS_DIAG 마커를 삭제했습니다.")
         self._sync_sd_controls()
         self._validate_g80_hint()
         self._sync_update_controls()
@@ -495,7 +496,13 @@ class BuilderApp(tk.Tk):
         elif name == "DISABLE_GCS_ONCE" and enabled:
             if not messagebox.askyesno("1회성 순정 부팅 요청", f"대상: {snapshot.root}\n\nDISABLE_GCS_ONCE는 다음 차량 시동 때 딱 1번만 순정 화면으로 켜지고 마커가 자동으로 소모됩니다. 지속형 DISABLE_GCS와 달리 다음 시동부터는 패치 화면으로 돌아갑니다. 계속할까요?", default=messagebox.NO):
                 return
-        elif name in ("RESET_GCS_WATCHDOG", "GCS_DIAG") and enabled:
+        elif name == "GCS_DIAG" and enabled:
+            if not messagebox.askyesno("진단 로그 기록 켜기", f"대상: {snapshot.root}\n\nGCS_DIAG 마커를 만들까요? 다음 부팅부터 진단 스냅샷을 저장합니다.", default=messagebox.NO):
+                return
+        elif name == "GCS_DIAG" and not enabled:
+            if not messagebox.askyesno("진단 로그 기록 끄기", f"대상: {snapshot.root}\n\nSD에서 GCS_DIAG 마커를 삭제할까요? 이후 부팅부터 진단 스냅샷을 저장하지 않습니다.", default=messagebox.NO):
+                return
+        elif name == "RESET_GCS_WATCHDOG" and enabled:
             if not messagebox.askyesno("SD 마커 생성", f"대상: {snapshot.root}\n\n{name} 마커를 생성할까요? 정차 상태에서만 차량을 확인하세요.", default=messagebox.NO):
                 return
         elif name in ("DISABLE_GCS", "DISABLE_GCS_ONCE", "UNINSTALL_GCS") and not enabled:
@@ -619,7 +626,7 @@ class BuilderApp(tk.Tk):
                 source, version = select_firmware(source_text)
                 validate_output_parent(output_text, source)
                 ok = True
-                hint = f"공식 펌웨어를 확인했어요 (버전 {version}) · 필요한 파일 4개가 있어요. 나머지 검사는 만드는 동안 해요."
+                hint = f"공식 펌웨어 확인됨 (v{version}) · 나머지 검사는 빌드 중 진행"
             except Exception as exc:
                 ok = False
                 hint = str(exc) or "경로를 확인하지 못했습니다."
@@ -667,14 +674,14 @@ class BuilderApp(tk.Tk):
 
     def _on_close(self) -> None:
         if self._sd_writing:
-            if not messagebox.askyesno("SD 카드에 쓰는 중 · 끌까요?", "SD 카드에 쓰는 작업이 아직 끝나지 않았어요. 끝난 뒤에 끄는 걸 권해요. 응답이 멈춘 경우에만 끄고, SD 카드 상태를 다시 확인해 주세요. 끌까요?", default=messagebox.NO):
+            if not messagebox.askyesno("SD 기록 중 · 끌까요?", "SD에 아직 기록 중입니다. 끝난 뒤 끄세요. 응답이 멈춘 경우에만 끄고 SD 상태를 다시 확인하세요.", default=messagebox.NO):
                 return
         if self._running:
             if not messagebox.askyesno(
                 "작업 중 · 정말 끌까요?",
-                "작업이 끝날 때까지 기다리는 걸 권해요.\n\n"
-                "응답이 한참 멈춘 경우에만 강제로 끄세요. 중간에 멈추면 SD 카드에 어중간한 파일이 남을 수 있으니, "
-                "직접 확인하지 않은 SD 카드는 차에 꽂지 마세요. 기존 PC 완성 폴더와 순정 파일은 그대로 남아요.\n\n"
+                "작업이 끝날 때까지 기다리세요.\n\n"
+                "강제 종료 시 SD에 불완전한 파일이 남을 수 있습니다. 확인하지 않은 SD는 차에 꽂지 마세요. "
+                "기존 PC 완성 폴더와 순정 파일은 유지됩니다.\n\n"
                 "정말 끌까요?",
                 default=messagebox.NO,
             ):
@@ -753,7 +760,7 @@ class BuilderApp(tk.Tk):
         self._update_checking = True
         self._sync_update_controls()
         if manual:
-            self.update_status_var.set(f"현재 v{__version__} · 확인 중…")
+            self.update_status_var.set("확인 중…")
 
         def check_worker() -> None:
             try:
@@ -769,12 +776,12 @@ class BuilderApp(tk.Tk):
         self._sync_update_controls()
         url = RELEASES_URL
         if error is not None:
-            self.update_status_var.set(f"현재 v{__version__}" + (" · 확인 실패" if manual else ""))
+            self.update_status_var.set("확인 실패" if manual else "")
         elif release is None:
-            self.update_status_var.set(f"현재 v{__version__} · 새 안정 버전 없음")
+            self.update_status_var.set("최신 버전")
         else:
             # check_for_update validates the release against the fixed repository.
-            self.update_status_var.set(f"현재 v{__version__} · 새 버전 v{release.version} (다운로드 페이지에서 받기)")
+            self.update_status_var.set(f"새 버전 v{release.version}")
             if release.release_url.startswith(RELEASES_URL + "/tag/"):
                 url = release.release_url
         # Startup checks are informational only; never pop up or open a browser.
@@ -946,22 +953,22 @@ def inspect_wizard_sd(selection: str) -> WizardSD:
     warnings = []
     if target and target.kind == "map" and (not (stock or backup_ok) or (backup_path and not backup_ok)):
         target = None
-        error = "순정 업데이트 파일이나 정확한 순정 백업을 확인하지 못했어요. 직접 확인이 필요해요."
+        error = "순정 업데이트 파일 또는 순정 백업을 확인하지 못했습니다."
     if not writable:
-        warnings.append("읽기 전용 카드예요. 쓰기 스위치를 확인해 주세요.")
+        warnings.append("읽기 전용 SD입니다. 쓰기 스위치를 확인하세요.")
     if ".lge.upgrade.xml" not in entries:
-        warnings.append("차량 순정 버전 정보가 없어요. 차에서 업데이트가 인식되지 않을 수 있어요.")
+        warnings.append("차량 순정 버전 정보 없음 — 업데이트가 인식되지 않을 수 있습니다.")
     if target is None:
-        warnings.append("이 카드에는 설치 파일을 자동으로 쓰지 않아요: " + error)
+        warnings.append("자동 쓰기 불가: " + error)
     if markers is None:
-        warnings.append("복구 모드 변경은 상태를 확인한 카드에서만 할 수 있어요.")
+        warnings.append("복구 설정은 상태를 확인한 SD에서만 변경할 수 있습니다.")
     if markers and any(v == "blocked" for v in markers.states.values()):
-        warnings.append("SD에 문제가 있는 파일이 있어요. 'SD 검사'로 확인한 뒤 다시 시도해 주세요.")
+        warnings.append("SD에 문제 파일 있음 — [SD 검사] 후 다시 시도하세요.")
     identity = root, serial, writable
     if (_sd_volume_info(root) != identity
             or markers and (markers.root, markers.volume_serial, markers.writable) != identity
             or target and (target.root, target.volume_serial, target.writable) != identity):
-        raise ValueError("검사 중 SD 카드가 바뀌었어요. 다시 확인해 주세요.")
+        raise ValueError("검사 중 SD 카드가 바뀌었습니다. 다시 확인하세요.")
     return WizardSD(root, serial, writable, badge, markers, target, backup, "\n".join(warnings))
 
 
@@ -969,42 +976,42 @@ def wizard_sd_guide(sd: WizardSD) -> tuple[str, str, str]:
     """Translate technical SD state into plain Korean: (now, backup, next step)."""
     states = sd.markers.states if sd.markers else {}
     if states.get("UNINSTALL_GCS") == "active":
-        current = "완전 복원 요청이 켜져 있음"
+        current = "완전 복원 요청됨"
     elif states.get("DISABLE_GCS") == "active":
-        current = "임시 순정 모드가 켜져 있음"
+        current = "임시 순정 모드 켜짐"
     elif states.get("DISABLE_GCS_ONCE") == "active":
-        current = "1회성 순정 부팅이 예약되어 있음 (다음 시동 1회만)"
-    elif sd.badge.startswith("이미 설치"):
-        current = "이미 설치 파일이 들어 있음"
+        current = "1회성 순정 부팅 예약됨"
+    elif sd.badge == BADGE_INSTALLED:
+        current = "설치 파일 있음"
     else:
         current = "처음 쓰는 순정 SD"
     if sd.backup.startswith("순정 백업 있음"):
-        backup = "있음 — 안심하고 진행해도 돼요"
+        backup = "있음"
     elif "확인 필요" in sd.backup:
-        backup = "확인 필요 — 기존 백업 파일이 순정과 달라요"
+        backup = "확인 필요 — 순정과 다름"
     elif "자동 저장돼요" in sd.backup:
-        backup = "아직 없음 — 설치할 때 자동으로 저장돼요"
+        backup = "없음 · 설치 시 자동 저장"
     elif sd.backup.startswith("아직 백업 없음"):
-        backup = "아직 없음 — 자동으로 저장할 순정 파일이 이 카드에 없어요"
+        backup = "없음 · 자동 저장 불가"
     else:
         backup = sd.backup or "확인 필요"
     blocked = bool(sd.markers and "blocked" in sd.markers.states.values())
     if not sd.writable:
-        nxt = "이 카드는 읽기 전용이에요. SD 카드의 쓰기 스위치를 확인하거나 다른 카드를 골라 주세요."
+        nxt = "읽기 전용 SD입니다. 쓰기 스위치를 확인하거나 다른 SD를 선택하세요."
     elif blocked:
-        nxt = "[SD 검사]로 문제를 확인한 뒤 다시 시도해 주세요."
+        nxt = "[SD 검사] 후 다시 시도하세요."
     elif states.get("UNINSTALL_GCS") == "active":
-        nxt = "이 SD를 차에 꽂고 시동을 켜면 원래 제네시스 화면으로 되돌리는 복원이 시작돼요."
+        nxt = "SD를 꽂고 시동하면 순정 복원이 시작됩니다."
     elif states.get("DISABLE_GCS") == "active":
-        nxt = "복구가 끝났다면 '설치 / 업데이트'에서 '복구 모드도 같이 끄기'를 켜고 진행하면 임시 순정 모드를 끌 수 있어요."
+        nxt = "해제하려면 '설치 / 업데이트'에서 '기존 순정·삭제 설정 해제'를 체크하세요."
     elif states.get("DISABLE_GCS_ONCE") == "active":
-        nxt = "이 SD를 차에 꽂고 시동을 켜면 딱 1번만 순정 화면으로 켜지고 마커는 자동으로 소모돼요. 그 화면에서 업데이트를 누르면 돼요."
-    elif sd.target is not None and sd.badge.startswith("이미 설치"):
-        nxt = "업데이트할 때는 '1회성 순정 부팅(DISABLE_GCS_ONCE)'을 켜 두면 PC를 다시 거치지 않아도 돼요. PC 없이 업데이트하거나, 문제가 있으면 '복구'를 선택하세요."
+        nxt = "SD를 꽂고 시동하면 1회만 순정 부팅하고 마커는 자동으로 소모됩니다. 순정 화면에서 업데이트하세요."
+    elif sd.target is not None and sd.badge == BADGE_INSTALLED:
+        nxt = "업데이트 시 '1회성 순정 부팅'을 켜면 PC 없이 진행됩니다. 문제가 있으면 '복구'를 선택하세요."
     elif sd.target is not None:
-        nxt = "이대로 다음을 눌러 설치 파일을 이 SD 카드에 바로 준비하세요."
+        nxt = "다음을 눌러 설치 파일을 SD에 쓰세요."
     else:
-        nxt = "이 카드에는 설치 파일을 바로 쓰지 않아요. 필요할 때 '복구'로 원래 화면 전환이나 복원을 준비할 수 있어요."
+        nxt = "자동 쓰기는 지원하지 않습니다. '복구'로 순정 전환·복원을 준비하세요."
     return current, backup, nxt
 
 
@@ -1017,7 +1024,7 @@ def disable_once_default_on(sd: WizardSD) -> bool:
     states = sd.markers.states if sd.markers else {}
     if states.get("DISABLE_GCS_ONCE") == "active":
         return True
-    return bool(sd.badge.startswith(BADGE_INSTALLED)
+    return bool(sd.badge == BADGE_INSTALLED
                 and states.get("UNINSTALL_GCS") != "active")
 
 
@@ -1038,37 +1045,32 @@ def wizard_next_steps(plan: WizardPlan) -> str:
     """Plain-Korean in-car checklist for the finished preparation."""
     if plan.mode == "pc":
         return "\n".join((
-            "1. PC에 설치 파일이 만들어졌어요. SD 카드는 건드리지 않았어요.",
-            "2. SD 카드에 넣으려면 SD 카드를 PC에 꽂고 '처음으로'를 누른 뒤 1단계부터 '설치 / 업데이트'로 진행하세요.",
-            "3. 차에 쓰기 전에 지금 쓰는 순정 SD 카드를 따로 백업해 두세요.",
-            "4. 완성 폴더는 지우지 말고 보관하세요. 나중에 다시 SD에 넣을 때 쓸 수 있어요.",
+            "1. PC에 설치 파일 준비 완료 — SD 카드는 그대로",
+            "2. SD에 넣으려면 '처음으로' → 1단계 '설치 / 업데이트'",
+            "3. 순정 SD를 따로 백업하고 완성 폴더는 보관하세요",
         ))
     if plan.mode == "recovery" and plan.recovery == "UNINSTALL_GCS":
         return "\n".join((
-            "1. 차를 안전한 곳에 세우고 시동을 꺼요.",
-            "2. 준비한 SD 카드를 차량 내비게이션 SD 슬롯에 꽂고 시동을 켜요. 패치를 지우고 원래 상태로 되돌리는 복원이 시작돼요.",
-            "3. 복원이 끝나면 SD 카드를 빼고 시동을 껐다 켜서 원래 제네시스 화면이 나오는지 확인하세요.",
-            "4. 화면이 정상으로 돌아오지 않으면 차를 움직이지 말고 정비 지원을 받으세요.",
+            "1. 안전한 곳에 정차 후 시동을 끄고 SD를 꽂습니다.",
+            "2. 시동을 켜면 패치 삭제와 순정 복원이 시작됩니다.",
+            "3. 복원 후 SD를 빼고 재시동해 순정 화면을 확인하세요. 비정상이면 정비 지원.",
         ))
     if plan.mode == "recovery":
         return "\n".join((
-            "1. 시동을 끄고 준비한 SD 카드를 차량 내비게이션 SD 슬롯에 꽂아요.",
-            "2. 시동을 켜면 패치는 그대로 둔 채 원래 제네시스 화면으로 켜져요. 정비소에 보여 줄 때 그대로 쓰면 돼요.",
-            "3. 다시 패치 화면으로 돌아가려면 SD 카드를 PC에 꽂고 '설치 / 업데이트'에서 '복구 모드도 같이 끄기'를 켜고 진행하세요.",
-            "4. 설정을 끌 때까지는 시동을 켤 때마다 원래 제네시스 화면으로 켜져요.",
+            "1. 시동을 끄고 SD를 꽂은 뒤 시동을 켜면 패치는 유지된 채 순정 화면으로 켜집니다.",
+            "2. 해제할 때까지 매 시동마다 순정 화면으로 부팅합니다.",
+            "3. 패치 화면 복귀: PC에서 '설치 / 업데이트' → '기존 순정·삭제 설정 해제' 체크",
         ))
     if plan_uses_one_shot(plan):
         return "\n".join((
-            ONE_SHOT_FLOW,
-            "・ 시동을 켜면 딱 1번만 순정 제네시스 화면으로 켜지고, SD의 1회성 마커(DISABLE_GCS_ONCE)는 자동으로 소모돼요.",
-            "・ 그 순정 화면에서 [설정 → 일반 → SW 정보/업데이트 → 업데이트]를 눌러 설치를 시작하세요.",
-            "・ 설치가 끝나면 차를 세운 상태에서 시동을 껐다 켜면 새 G80 화면으로 켜져요.",
+            "1. SD 꽂고 시동 (1회 순정 부팅)",
+            "2. [업데이트] 실행",
+            "3. 재시동 (새 G80 적용)",
         ))
     return "\n".join((
-        "1. 차를 안전한 곳에 세우고 시동을 끈 뒤, 준비한 SD 카드를 차량 내비게이션 SD 슬롯에 꽂아요.",
-        "2. 시동을 켜고 [설정 → 일반 → SW 정보/업데이트 → 업데이트]를 눌러 설치를 시작해요.",
-        "3. 설치가 끝나면 화면 안내를 확인하고, 차를 세운 상태에서 시동을 껐다 켜요.",
-        "4. Android Auto 화면이 나오는지 확인하세요. 문제가 생기면 같은 SD로 '복구'를 다시 준비하거나 정비 지원을 받으세요.",
+        "1. SD 꽂고 시동",
+        "2. [업데이트] 실행",
+        "3. 재시동 (새 G80 적용)",
     ))
 
 
@@ -1077,11 +1079,11 @@ def wizard_marker_operations(sd: WizardSD, mode: str, recovery: str,
     """Generate exactly the confirmed actions. Never delete one-shot markers."""
     states = sd.markers.states if sd.markers else {}
     if any(value == "blocked" for value in states.values()):
-        raise ValueError("SD에 문제가 있는 파일이 있어요. 'SD 검사'로 확인한 뒤 다시 선택해 주세요.")
+        raise ValueError("SD에 문제 파일이 있습니다. [SD 검사] 후 다시 선택하세요.")
     ops = []
     if mode == "recovery":
         if sd.markers is None or recovery not in ("DISABLE_GCS", "UNINSTALL_GCS"):
-            raise ValueError("상태를 확인한 SD 카드와 복구 방법을 선택해 주세요.")
+            raise ValueError("상태 확인된 SD와 복구 방법을 선택하세요.")
         if states.get(recovery) != "active":
             ops.append((recovery, True))
         other = "UNINSTALL_GCS" if recovery == "DISABLE_GCS" else "DISABLE_GCS"
@@ -1089,7 +1091,7 @@ def wizard_marker_operations(sd: WizardSD, mode: str, recovery: str,
             ops.append((other, False))
     elif mode == "install":
         if sd.target is None:
-            raise ValueError("이 SD 카드에는 설치 파일을 바로 쓸 수 없어요. 다른 카드를 고르거나 'SD 카드 없이 PC에만 설치 파일 만들기'를 이용해 주세요.")
+            raise ValueError("이 SD에는 바로 쓸 수 없습니다. 다른 SD를 선택하거나 'SD 카드 없이 PC에서만 만들기'를 사용하세요.")
         if clear_recovery:
             ops.extend((name, False) for name in ("DISABLE_GCS", "UNINSTALL_GCS")
                        if states.get(name) == "active")
@@ -1100,12 +1102,12 @@ def wizard_marker_operations(sd: WizardSD, mode: str, recovery: str,
         elif once_active and not once_selected:
             ops.append(("DISABLE_GCS_ONCE", False))
     else:
-        raise ValueError("할 일을 선택해 주세요.")
+        raise ValueError("작업을 선택하세요.")
     for name in ("KEEP_INSTALLER", "RESET_GCS_WATCHDOG", "GCS_DIAG"):
         selected, active = flags.get(name, False), states.get(name) == "active"
         if selected and not active:
             ops.append((name, True))
-        elif name == "KEEP_INSTALLER" and active and not selected:
+        elif active and not selected and name != "RESET_GCS_WATCHDOG":
             ops.append((name, False))
     return tuple(ops)
 
@@ -1116,7 +1118,7 @@ def recheck_wizard_sd(expected: WizardSD) -> WizardSD:
         return (sd.root, sd.serial, sd.writable, sd.badge, sd.backup, sd.markers,
                 sd.target.kind if sd.target else None)
     if not current.writable or identity(current) != identity(expected):
-        raise ValueError("SD 카드가 바뀌었거나 상태가 달라졌어요. 처음 단계로 돌아가 다시 선택해 주세요.")
+        raise ValueError("SD 카드가 바뀌었거나 상태가 달라졌습니다. 1단계로 돌아가 다시 선택하세요.")
     return current
 
 
@@ -1126,11 +1128,11 @@ def apply_wizard_markers(sd: WizardSD, operations: tuple[tuple[str, bool], ...],
         return
     current = get_sd_marker_state(sd.root)
     if current.volume_serial != sd.serial or not current.writable:
-        raise ValueError("SD 카드가 바뀌었거나 읽기 전용이에요. 다시 확인해 주세요.")
+        raise ValueError("SD 카드가 바뀌었거나 읽기 전용입니다. 다시 확인하세요.")
     if sd.markers is not None and current != sd.markers:
-        raise ValueError("확인한 뒤 SD 카드 상태가 바뀌었어요. 처음 단계로 돌아가 다시 선택해 주세요.")
+        raise ValueError("확인 후 SD 상태가 바뀌었습니다. 1단계로 돌아가 다시 선택하세요.")
     if sd.markers is None and (not after_copy or any(v != "inactive" for v in current.states.values())):
-        raise ValueError("복사한 뒤 SD 카드 상태를 다시 확인하지 못했어요.")
+        raise ValueError("복사 후 SD 상태를 다시 확인하지 못했습니다.")
     for name, enabled in operations:
         report(f"{MARKER_LABELS.get(name, name)} {'켜기' if enabled else '끄기'}")
         current = set_sd_marker(current, name, enabled)
@@ -1149,36 +1151,36 @@ def execute_wizard_plan(plan: WizardPlan, progress, *, build=run_build) -> Wizar
     copied = None
     try:
         if plan.mode == "pc":
-            progress(0, "PC에서 설치 파일을 만드는 중")
+            progress(0, "PC에서 설치 파일 생성 중")
             package = build_verified_package(Path(plan.source), Path(plan.output), plan.dpi,
                 build=build, progress=progress)
             return WizardResult(package, None, "", None)
         if plan.sd is None:
-            raise ValueError("SD 카드를 먼저 선택해 주세요.")
-        progress(1, "SD 카드와 확인한 설정을 다시 확인하는 중")
+            raise ValueError("SD 카드를 먼저 선택하세요.")
+        progress(1, "SD·설정 재확인 중")
         sd = recheck_wizard_sd(plan.sd)
         if plan.mode in ("install", "existing"):
             if sd.target is None:
-                raise ValueError("이 SD 카드에는 설치 파일을 바로 쓸 수 없어요.")
+                raise ValueError("이 SD에는 바로 쓸 수 없습니다.")
             candidate = Path(plan.source)
             if plan.mode == "install":
-                progress(5, "PC에서 설치 파일을 만드는 중")
+                progress(5, "PC에서 설치 파일 생성 중")
                 package = build_verified_package(candidate, Path(plan.output), plan.dpi,
                     build=build, progress=lambda p, m: progress(5 + p * 45 // 100, m))
                 candidate = package
             sd = recheck_wizard_sd(plan.sd)
             if sd.target is None:
-                raise ValueError("SD 카드가 바뀌었어요. 처음 단계로 돌아가 다시 선택해 주세요.")
-            progress(50, "SD 카드에 설치 파일을 복사하고 검증하는 중")
+                raise ValueError("SD 카드가 바뀌었습니다. 1단계로 돌아가 다시 선택하세요.")
+            progress(50, "SD에 복사·검증 중")
             copied = copy_verified_package_to_sd(candidate, sd.target,
                 progress=lambda p, m: progress(50 + p * 44 // 100, m))
             package = candidate
         elif plan.mode != "recovery":
-            raise ValueError("알 수 없는 작업이에요.")
-        progress(95, "추가 옵션을 SD 카드에 반영하는 중")
+            raise ValueError("알 수 없는 작업입니다.")
+        progress(95, "SD에 설정 반영 중")
         apply_wizard_markers(sd, plan.operations, after_copy=copied is not None,
                             report=lambda msg: progress(96, msg))
-        progress(100, "PC 준비가 끝났어요. 차에서의 결과는 아직 확인 전이에요.")
+        progress(100, "PC 준비 완료 — 차량 동작은 직접 확인하세요.")
         return WizardResult(package, copied, "", None)
     except VerifiedPackagePublishError as exc:
         return WizardResult(package, copied, str(exc), exc.staging)
@@ -1189,45 +1191,45 @@ def execute_wizard_plan(plan: WizardPlan, progress, *, build=run_build) -> Wizar
 def wizard_summary(plan: WizardPlan) -> str:
     sd = plan.sd
     if plan.mode == "pc":
-        return ("할 일: PC에만 설치 파일 만들기 (SD 카드는 건드리지 않아요)\n"
-                "대상 SD: 선택 안 함 · SD 카드에 아무것도 쓰지 않아요\n"
+        return ("할 일: PC에만 설치 파일 만들기 (SD 미변경)\n"
+                "대상 SD: 없음\n"
                 f"공식 G80 펌웨어: {plan.source}\n"
                 f"PC 저장 위치: {plan.output}\n"
                 f"화면 크기: {plan.dpi if plan.dpi is not None else 190} DPI\n"
-                "추가 옵션: 바꾸지 않아요")
+                "추가 옵션: 변경 없음")
     if sd is None:
-        raise ValueError("SD 카드를 먼저 선택해 주세요.")
+        raise ValueError("SD 카드를 먼저 선택하세요.")
     current, backup, _next = wizard_sd_guide(sd)
     if plan.mode in ("install", "existing"):
-        action = "업데이트 / 다시 설치" if sd.badge.startswith("이미 설치") else "새로 설치"
+        action = "업데이트 / 재설치" if sd.badge == BADGE_INSTALLED else "새로 설치"
     else:
-        action = ("임시 순정 화면으로 켜기 (DISABLE_GCS)" if plan.recovery == "DISABLE_GCS"
-                  else "처음 순정 상태로 완전히 되돌리기 (UNINSTALL_GCS)")
+        action = ("임시 순정 모드 (DISABLE_GCS)" if plan.recovery == "DISABLE_GCS"
+                  else "완전 복원 (UNINSTALL_GCS)")
     lines = [f"대상 SD: {sd.root} · {current}", f"할 일: {action}"]
     if plan.mode == "install":
         lines += [f"공식 G80 펌웨어: {plan.source}", f"PC 저장 위치: {plan.output}",
                   f"화면 크기: {plan.dpi if plan.dpi is not None else 190} DPI",
                   f"순정 백업: {backup}"]
     elif plan.mode == "existing":
-        lines += [f"이미 만들어 둔 설치 파일: {plan.source}", "펌웨어 / 화면 크기: 그 파일 설정 그대로 사용",
+        lines += [f"기존 설치 파일: {plan.source}", "펌웨어·화면 크기: 기존 파일 설정 사용",
                   f"순정 백업: {backup}"]
     else:
-        lines += ["공식 G80 펌웨어 / 화면 크기: 바꾸지 않아요", "순정 백업: PC에서는 순정 파일을 건드리지 않아요"]
+        lines += ["펌웨어·화면 크기: 변경 없음", "순정 백업: PC의 순정 파일 미변경"]
     on = [f"{MARKER_LABELS.get(name, name)} ({name})" for name, enabled in plan.operations if enabled]
     off = [f"{MARKER_LABELS.get(name, name)} ({name})" for name, enabled in plan.operations if not enabled]
     lines += ["켜질 옵션: " + (", ".join(on) or "없음"),
               "꺼질 옵션: " + (", ".join(off) or "없음"),
-              "지도·순정 파일은 그대로 두고, SD 카드를 포맷하지 않아요."]
+              "지도·순정 파일 유지 · SD 포맷 안 함"]
     if plan_uses_one_shot(plan):
         lines.append("차에서 할 순서: " + ONE_SHOT_FLOW)
     if plan.mode in ("install", "existing") and sd.markers:
         retained = [n for n in ("DISABLE_GCS_ONCE", "DISABLE_GCS", "UNINSTALL_GCS")
                     if sd.markers.states.get(n) == "active" and (n, False) not in plan.operations]
         if retained:
-            lines.append("참고: 켜져 있는 " + ", ".join(f"{MARKER_LABELS.get(n, n)} ({n})" for n in retained)
-                         + "은(는) 그대로 유지돼요. 다음 시동 때 원래 제네시스 화면으로 먼저 켜질 수 있어요.")
+            lines.append("유지되는 설정: " + ", ".join(f"{MARKER_LABELS.get(n, n)} ({n})" for n in retained)
+                         + " — 다음 시동 때 순정 화면으로 먼저 부팅될 수 있습니다.")
     if sd.warning:
-        lines += ["확인이 필요한 점: " + sd.warning]
+        lines += ["확인 필요: " + sd.warning]
     return "\n".join(lines)
 
 
@@ -1254,30 +1256,31 @@ class WizardApp(BuilderApp):
         self.summary_var = tk.StringVar()
         self.wizard_title = tk.StringVar()
         self.wizard_subtitle = tk.StringVar()
-        self.sd_state_var = tk.StringVar(value="아직 SD 카드를 고르지 않았어요.")
+        self.sd_state_var = tk.StringVar(value="SD 카드 미선택")
         self.sd_backup_var = tk.StringVar(value="—")
-        self.sd_next_var = tk.StringVar(value="SD 카드를 고르면 여기에 다음에 할 일을 알려 드려요.")
+        self.sd_next_var = tk.StringVar(value="SD 카드를 선택하세요.")
         self.next_steps_var = tk.StringVar()
         self._last_write_backup = None
         style = ttk.Style(self)
         style.configure("Wizard.Primary.TButton", font=("Segoe UI", 10, "bold"), padding=(12, 7))
         style.configure("Wizard.Primary.TRadiobutton", font=("Segoe UI", 11, "bold"), foreground="#175985")
         style.configure("Wizard.Secondary.TRadiobutton", font=("Segoe UI", 10))
+        style.configure("Wizard.Green.Horizontal.TProgressbar", background="#0a7d32", troughcolor="#e3efe6")
         header = ttk.Frame(self, padding=(20, 14, 20, 6))
         header.pack(fill="x")
         ttk.Label(header, text="제네시스 DH · Android Auto 설치 준비", font=("Segoe UI", 17, "bold")).pack(anchor="w")
         banner = ttk.Frame(header)
         banner.pack(fill="x", pady=4)
         ttk.Label(banner,
-                  text=f"v{__version__} · 설치 전에 순정 SD 카드 백업을 따로 보관해 주세요",
+                  text=f"v{__version__} · 설치 전 순정 SD 백업 필수",
                   foreground="#a33b00").pack(side="left")
-        self.update_btn = ttk.Button(banner, text="새 버전 확인 (다운로드 페이지)", command=self._manual_update_check)
+        self.update_btn = ttk.Button(banner, text="새 버전 확인", command=self._manual_update_check)
         self.update_btn.pack(side="right")
         ttk.Label(banner, textvariable=self.update_status_var).pack(side="right", padx=8)
         stepper = ttk.Frame(header)
         stepper.pack(fill="x", pady=(8, 0))
         self.step_labels = []
-        for text in ("1  SD 카드 고르기", "2  할 일 고르기", "3  확인하고 실행"):
+        for text in ("1  SD 선택", "2  작업 선택", "3  확인·실행"):
             label = ttk.Label(stepper, text=text, anchor="center", padding=7)
             label.pack(side="left", fill="x", expand=True)
             self.step_labels.append(label)
@@ -1321,19 +1324,18 @@ class WizardApp(BuilderApp):
         self.sd_refresh_btn.pack(side="left")
         ttk.Label(box, textvariable=self.badge_var, font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(14, 4))
         ttk.Label(box, textvariable=self.sd_status_var, wraplength=720, justify="left").pack(anchor="w")
-        guide = ttk.LabelFrame(page, text="지금 이 SD 카드는요", padding=12)
+        guide = ttk.LabelFrame(page, text="SD 상태", padding=12)
         guide.pack(fill="x", pady=(14, 0))
         for title, var in (("현재 상태", self.sd_state_var), ("순정 백업", self.sd_backup_var),
-                           ("다음에 하면 좋은 일", self.sd_next_var)):
+                           ("다음 할 일", self.sd_next_var)):
             line = ttk.Frame(guide)
             line.pack(fill="x", pady=2)
             ttk.Label(line, text=title, width=16, foreground="#555555").pack(side="left", anchor="n")
             ttk.Label(line, textvariable=var, wraplength=560, justify="left").pack(side="left", fill="x", expand=True)
         ttk.Label(page,
-                  text="설치 파일은 차량 내비게이션에 꽂혀 있던 SD 카드에 넣어요. 작업을 시작하면 끝날 때까지 SD 카드를 빼지 마세요. "
-                       "지도와 순정 파일은 그대로 두고, SD 카드를 포맷하지 않아요.",
+                  text="작업 중 SD 카드를 빼지 마세요. 지도·순정 파일은 유지되며 포맷하지 않습니다.",
                   wraplength=720, foreground="#555555").pack(anchor="w", pady=(12, 0))
-        self.pc_only_btn = ttk.Button(page, text="SD 카드 없이 PC에만 설치 파일 만들기", command=self._wizard_pc_only)
+        self.pc_only_btn = ttk.Button(page, text="SD 카드 없이 PC에서만 만들기", command=self._wizard_pc_only)
         self.pc_only_btn.pack(anchor="w", pady=(14, 0))
 
     def _wizard_build_action(self, page):
@@ -1348,16 +1350,16 @@ class WizardApp(BuilderApp):
             frame.pack(side="left", fill="both", expand=True, padx=(0, 8))
         self.install_radio = ttk.Radiobutton(install, text="설치 / 업데이트", variable=self.mode_var, value="install", command=self._wizard_mode_changed)
         self.install_radio.pack(anchor="w")
-        ttk.Label(install, text="새로 설치하거나 최신 버전으로 올릴 때 선택해요. PC에서 파일을 만든 뒤 SD 카드에 바로 넣어 드려요.",
+        ttk.Label(install, text="새 설치·업데이트. PC에서 만들고 SD에 바로 씁니다.",
                   wraplength=300, foreground="#555555").pack(anchor="w", pady=(4, 0))
         self.recovery_radio = ttk.Radiobutton(recovery, text="복구", variable=self.mode_var, value="recovery", command=self._wizard_mode_changed)
         self.recovery_radio.pack(anchor="w")
-        ttk.Label(recovery, text="문제가 생겼거나 정비소에 갈 때, 차를 원래 제네시스 화면으로 돌려놓을 준비를 해요.",
+        ttk.Label(recovery, text="차를 순정 화면으로 되돌릴 SD를 준비합니다.",
                   wraplength=300, foreground="#555555").pack(anchor="w", pady=(4, 0))
         self.install_panel = ttk.LabelFrame(page, text="설치 설정", padding=12)
         self.install_inputs = ttk.Frame(self.install_panel)
         self.install_inputs.pack(fill="x")
-        ttk.Label(self.install_inputs, text="공식 G80 2018 펌웨어 폴더 (현대 내비게이션 업데이터로 받은 폴더)").pack(anchor="w")
+        ttk.Label(self.install_inputs, text="공식 G80 2018 펌웨어 폴더").pack(anchor="w")
         row = ttk.Frame(self.install_inputs)
         row.pack(fill="x", pady=(3, 2))
         self.source_entry = ttk.Entry(row, textvariable=self.g80_var)
@@ -1366,7 +1368,7 @@ class WizardApp(BuilderApp):
         self.source_btn.pack(side="left")
         self.g80_hint = ttk.Label(self.install_inputs, textvariable=self.g80_check_var, foreground="#555555", wraplength=720)
         self.g80_hint.pack(anchor="w", pady=(2, 8))
-        ttk.Label(self.install_inputs, text="PC에 만들어 둘 폴더 (기존 완성본은 그대로 보존)").pack(anchor="w")
+        ttk.Label(self.install_inputs, text="PC 저장 폴더 (기존 완성본 보존)").pack(anchor="w")
         row = ttk.Frame(self.install_inputs)
         row.pack(fill="x", pady=(3, 10))
         self.output_entry = ttk.Entry(row, textvariable=self.out_var)
@@ -1375,105 +1377,105 @@ class WizardApp(BuilderApp):
         self.output_btn.pack(side="right")
         row = ttk.Frame(self.install_inputs)
         row.pack(fill="x")
-        ttk.Label(row, text="화면 크기 (아이콘·글자 크기)").pack(side="left", padx=(0, 8))
+        ttk.Label(row, text="화면 크기").pack(side="left", padx=(0, 8))
         self.dpi_combo = ttk.Combobox(row, textvariable=self.dpi_label_var, state="readonly", values=[name for name, _ in DPI_PRESETS], width=36)
         self.dpi_combo.pack(side="left")
         self.dpi_combo.bind("<<ComboboxSelected>>", lambda *_: self._toggle_custom_dpi())
         self.custom_spin = ttk.Spinbox(row, from_=100, to=260, textvariable=self.custom_dpi_var, width=6, state="disabled")
         self.custom_spin.pack(side="left", padx=8)
-        ttk.Label(self.install_inputs, text="190 권장: 아이콘·글자가 시원하게 보여요 / 240: 원래 크기처럼 크게 보여요",
+        ttk.Label(self.install_inputs, text="190 권장 · 240 원래 크기",
                   foreground="#555555", wraplength=720).pack(anchor="w", pady=(4, 0))
-        ttk.Label(self.install_inputs, text="설치 뒤에도 SD 카드의 AA_DPI.txt 숫자만 바꾸면 다시 설치하지 않고 화면 크기를 바꿀 수 있어요.",
+        ttk.Label(self.install_inputs, text="설치 후에는 SD의 AA_DPI.txt로 화면 크기를 바꿀 수 있습니다.",
                   foreground="#555555", wraplength=720).pack(anchor="w", pady=(2, 0))
         self.clear_recovery = ttk.Checkbutton(self.install_panel,
-            text="설치하면서 켜져 있던 복구 모드도 같이 끄기 (보통 켜 두면 좋아요)",
+            text="기존 순정·삭제 설정 해제 (권장)",
             variable=self.clear_recovery_var)
         self.clear_recovery.pack(anchor="w", pady=(10, 0))
         # One-shot stock reboot: distinct from persistent DISABLE_GCS.
         self.disable_once = ttk.Checkbutton(self.install_panel,
-            text="다음 시동에 딱 1번만 순정 부팅 준비 (1회성 DISABLE_GCS_ONCE · 자동 소모) — 이미 설치된 SD는 기본 켜짐",
+            text="1회성 순정 부팅 (DISABLE_GCS_ONCE · 자동 소모)",
             variable=self.disable_once_var, command=self._wizard_update_summary)
         self.disable_once.pack(anchor="w", pady=(4, 0))
         self.existing_panel = ttk.Frame(self.install_panel)
-        ttk.Label(self.existing_panel, text="이미 만들어 둔 설치 파일 폴더 (SD 카드에 넣기 전에 전체를 다시 검사해요)").pack(anchor="w")
+        ttk.Label(self.existing_panel, text="기존 설치 파일 폴더 (쓰기 전 전체 재검사)").pack(anchor="w")
         existing_row = ttk.Frame(self.existing_panel)
         existing_row.pack(fill="x")
         self.existing_entry = ttk.Entry(existing_row, textvariable=self.existing_path_var)
         self.existing_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.existing_btn = ttk.Button(existing_row, text="찾아보기…", command=self._wizard_browse_existing)
         self.existing_btn.pack(side="right")
-        self.existing_check = ttk.Checkbutton(self.install_panel, text="이미 만들어 둔 설치 파일이 있어요",
+        self.existing_check = ttk.Checkbutton(self.install_panel, text="기존 설치 파일 사용",
                                                 variable=self.existing_var, command=self._wizard_input_mode)
         self.existing_check.pack(anchor="w", pady=(8, 0))
-        self.recovery_panel = ttk.LabelFrame(page, text="어떻게 복구할까요?", padding=12)
-        self.disable_radio = ttk.Radiobutton(self.recovery_panel, text="임시 순정 화면으로 켜기 (DISABLE_GCS)", variable=self.recovery_var, value="DISABLE_GCS")
+        self.recovery_panel = ttk.LabelFrame(page, text="복구 방법", padding=12)
+        self.disable_radio = ttk.Radiobutton(self.recovery_panel, text="임시 순정 모드 (DISABLE_GCS · 지속형)", variable=self.recovery_var, value="DISABLE_GCS")
         self.disable_radio.pack(anchor="w")
         ttk.Label(self.recovery_panel,
-                  text="패치는 지우지 않고, 당분간만 원래 제네시스 화면으로 켤 때 선택해요. (예: 정비소 맡길 때, 잠시 테스트할 때)",
+                  text="패치는 유지한 채 순정 화면으로 부팅합니다. 해제할 때까지 유지됩니다.",
                   wraplength=720, foreground="#555555").pack(anchor="w", pady=(2, 12))
-        self.uninstall_radio = ttk.Radiobutton(self.recovery_panel, text="처음 순정 상태로 완전히 되돌리기 (UNINSTALL_GCS)", variable=self.recovery_var, value="UNINSTALL_GCS")
+        self.uninstall_radio = ttk.Radiobutton(self.recovery_panel, text="완전 복원 (UNINSTALL_GCS)", variable=self.recovery_var, value="UNINSTALL_GCS")
         self.uninstall_radio.pack(anchor="w")
         ttk.Label(self.recovery_panel,
-                  text="넣었던 패치를 깨끗이 지우고 원래 상태로 되돌릴 준비를 해요. SD에 준비된 뒤 차에 꽂고 시동을 켜면 복원이 시작돼요.",
+                  text="패치를 삭제하고 순정 상태로 되돌립니다. SD를 꽂고 시동하면 복원이 시작됩니다.",
                   wraplength=720, foreground="#555555").pack(anchor="w", pady=(2, 6))
         ttk.Label(self.recovery_panel,
-                  text="확인해 주세요: 이 복원은 되돌리기 어려워요. 차를 안전한 곳에 세우고, 순정 SD 백업을 따로 보관한 뒤 진행하세요.",
+                  text="주의: 패치 삭제·복원은 되돌리기 어렵습니다. 안전 정차 후 순정 SD 백업을 확인하세요.",
                   foreground="#a33b00", wraplength=720).pack(anchor="w", pady=(0, 8))
         ttk.Label(self.recovery_panel,
-                  text="PC에서는 SD 카드에 복구 설정만 해 둘 뿐, 실제 복원은 차에 꽂고 시동을 켤 때 시작돼요. 선택하지 않은 다른 복구 설정은 요약에서 정리해서 보여 드려요.",
+                  text="PC는 SD에 설정만 기록합니다. 실제 복원은 차에서 시동할 때 시작됩니다.",
                   wraplength=720, foreground="#555555").pack(anchor="w")
 
     def _wizard_build_confirm(self, page):
-        summary = ttk.LabelFrame(page, text="이대로 진행할까요? — 작업 요약", padding=12)
+        summary = ttk.LabelFrame(page, text="작업 요약", padding=12)
         summary.pack(fill="x")
         ttk.Label(summary, textvariable=self.summary_var, justify="left", wraplength=720).pack(anchor="w")
-        self.advanced_btn = ttk.Button(page, text="▸ 추가 옵션 (잘 모르면 그대로 두셔도 됩니다)", command=self._wizard_toggle_advanced)
+        self.advanced_btn = ttk.Button(page, text="▸ 추가 옵션", command=self._wizard_toggle_advanced)
         self.advanced_btn.pack(anchor="w", pady=(10, 4))
-        self.advanced = ttk.LabelFrame(page, text="추가 옵션 (잘 모르면 그대로 두셔도 됩니다)", padding=10)
+        self.advanced = ttk.LabelFrame(page, text="추가 옵션", padding=10)
         self.flag_checks = {}
         descriptions = {
-            "DISABLE_GCS_ONCE": "1회성 순정 부팅 마커 만들기 (DISABLE_GCS_ONCE) — 다음 시동에 딱 1번만 순정 부팅하고 마커가 자동 소모돼요. 지속형 DISABLE_GCS와는 달라요.",
-            "KEEP_INSTALLER": "설치 끝난 뒤에도 SD에 설치 파일 남겨 두기 — 보통은 한 번 설치하면 자동으로 정리돼요. 여러 번 테스트할 때만 켜세요.",
-            "RESET_GCS_WATCHDOG": "연속 오류로 안 켜질 때 실패 횟수 초기화하기 — 부팅 오류가 반복돼 패치가 자동으로 멈췄을 때 한 번만 풀어 줘요.",
-            "GCS_DIAG": "문제 원인 파악용 진단 기록 남기기 — 오류가 생겼을 때 분석할 수 있게 기록 파일을 같이 저장해요.",
+            "DISABLE_GCS_ONCE": "1회성 순정 부팅 (DISABLE_GCS_ONCE · 자동 소모)",
+            "KEEP_INSTALLER": "설치 파일 유지 (KEEP_INSTALLER)",
+            "RESET_GCS_WATCHDOG": "부팅 실패 횟수 초기화 (RESET_GCS_WATCHDOG · 1회성)",
+            "GCS_DIAG": "진단 로그 기록 (GCS_DIAG)",
         }
         for name, description in descriptions.items():
             var = self.disable_once_var if name == "DISABLE_GCS_ONCE" else self.flag_vars[name]
             checkbox = ttk.Checkbutton(self.advanced, text=description, variable=var, command=self._wizard_update_summary)
             checkbox.pack(anchor="w", pady=2)
             self.flag_checks[name] = checkbox
-        ttk.Label(self.advanced, text="이미 켜져 있는 진단·초기화 기록은 자동으로 끄지 않아요.", foreground="#555555", wraplength=720).pack(anchor="w", pady=(4, 0))
+        ttk.Label(self.advanced, text="켜져 있는 '진단 로그 기록'은 체크를 해제하면 SD에서 삭제됩니다.", foreground="#555555", wraplength=720).pack(anchor="w", pady=(4, 0))
         self._advanced_open = False
-        ttk.Label(page, text="확인을 누른 뒤에만 SD 카드를 바꿔요. 작업이 끝날 때까지 SD 카드를 빼지 마세요.",
+        ttk.Label(page, text="확인 후에만 SD에 기록합니다. 작업 중 SD를 빼지 마세요.",
                   foreground="#a33b00", wraplength=720).pack(anchor="w", pady=(12, 0))
 
     def _wizard_build_progress(self, page):
-        ttk.Label(page, textvariable=self.status_var, font=("Segoe UI", 12, "bold"), wraplength=720).pack(anchor="w", pady=(0, 8))
-        self.progress = ttk.Progressbar(page, maximum=100, mode="determinate")
+        self.progress_status_label = ttk.Label(page, textvariable=self.status_var, font=("Segoe UI", 12, "bold"), wraplength=720)
+        self.progress_status_label.pack(anchor="w", pady=(0, 8))
+        self.progress = ttk.Progressbar(page, maximum=100, mode="determinate",
+                                        style="Wizard.Green.Horizontal.TProgressbar")
         self.progress.pack(fill="x", pady=(0, 10))
-        ttk.Label(page, textvariable=self.preserved_var, foreground="#a33b00", wraplength=720, justify="left").pack(anchor="w")
-        actions = ttk.Frame(page)
+        self.next_steps_frame = ttk.LabelFrame(page, text="차에서 할 일", padding=12)
+        ttk.Label(self.next_steps_frame, textvariable=self.next_steps_var, justify="left", wraplength=700).pack(anchor="w")
+        self.details_toggle = ttk.Button(page, text="▸ 폴더 · 로그 보기", command=self._wizard_toggle_details)
+        self.details_frame = ttk.Frame(page)
+        ttk.Label(self.details_frame, textvariable=self.preserved_var, foreground="#a33b00", wraplength=720, justify="left").pack(anchor="w")
+        actions = ttk.Frame(self.details_frame)
         actions.pack(fill="x", pady=(6, 4))
         self.open_btn = ttk.Button(actions, text="완성 폴더 열기", command=self._open_last_output)
-        self.open_btn.pack(side="left", padx=(0, 5))
         self.preserved_btn = ttk.Button(actions, text="보존된 폴더 열기", command=self._open_preserved_output)
-        self.preserved_btn.pack(side="left", padx=(0, 5))
         self.backup_btn = ttk.Button(actions, text="SD 백업 폴더 열기", command=lambda: open_folder(self._last_write_backup) if self._last_write_backup else None)
-        self.backup_btn.pack(side="left")
-        self.next_steps_frame = ttk.LabelFrame(page, text="다음에 차에서 할 일", padding=12)
-        ttk.Label(self.next_steps_frame, textvariable=self.next_steps_var, justify="left", wraplength=700).pack(anchor="w")
-        self.log_toggle = ttk.Button(page, text="▸ 자세히 보기 (개발자용 로그)", command=self._wizard_toggle_log)
-        self.log_toggle.pack(anchor="w", pady=(4, 2))
-        self.log_box = scrolledtext.ScrolledText(page, height=12, state="disabled", font=("Consolas", 9))
-        self._log_open = False
+        self.log_box = scrolledtext.ScrolledText(self.details_frame, height=12, state="disabled", font=("Consolas", 9))
+        self.log_box.pack(fill="both", expand=True, pady=(4, 0))
+        self._details_open = False
 
-    def _wizard_toggle_log(self):
-        self._log_open = not self._log_open
-        if self._log_open:
-            self.log_box.pack(fill="both", expand=True)
+    def _wizard_toggle_details(self):
+        self._details_open = not self._details_open
+        if self._details_open:
+            self.details_frame.pack(fill="both", expand=True)
         else:
-            self.log_box.pack_forget()
-        self.log_toggle.configure(text="▾ 자세히 보기 (개발자용 로그)" if self._log_open else "▸ 자세히 보기 (개발자용 로그)")
+            self.details_frame.pack_forget()
+        self.details_toggle.configure(text="▾ 폴더 · 로그 보기" if self._details_open else "▸ 폴더 · 로그 보기")
 
     def _wizard_toggle_advanced(self):
         self._advanced_open = not self._advanced_open
@@ -1481,16 +1483,15 @@ class WizardApp(BuilderApp):
             self.advanced.pack(fill="x", after=self.advanced_btn)
         else:
             self.advanced.pack_forget()
-        text = "추가 옵션 (잘 모르면 그대로 두셔도 됩니다)"
-        self.advanced_btn.configure(text=("▾ " if self._advanced_open else "▸ ") + text)
+        self.advanced_btn.configure(text=("▾ " if self._advanced_open else "▸ ") + "추가 옵션")
 
     def _wizard_show(self, step):
         self._wizard_step = step
-        titles = ("1. 어떤 SD 카드를 쓸까요?", "2. 무엇을 할까요?", "3. 이대로 진행할까요?", "4. 작업하고 있어요")
-        subtitles = ("차량 내비게이션에 꽂혀 있던 SD 카드를 PC에 연결해 주세요. 카드를 고르면 지금 상태를 알려 드려요.",
-                     "설치·업데이트는 현대 내비게이션 업데이터로 받은 공식 G80 펌웨어 폴더가 있어야 해요. 복구는 펌웨어 없이도 할 수 있어요.",
-                     "아래 내용이 맞는지 확인해 주세요. 바꿀 게 있으면 '← 이전'으로 돌아가면 돼요.",
-                     "끝날 때까지 SD 카드를 빼지 마세요. PC에서 준비가 끝나도 실제 차에서의 설치는 따로 확인해야 해요.")
+        titles = ("1. SD 카드 선택", "2. 작업 선택", "3. 최종 확인", "4. 작업 중")
+        subtitles = ("차량 SD 카드를 PC에 연결해 선택하세요.",
+                     "설치·업데이트는 공식 G80 펌웨어 폴더가 필요합니다. 복구는 필요 없습니다.",
+                     "내용을 확인하세요. 바꾸려면 '← 이전'.",
+                     "작업 중 SD를 빼지 마세요. 차량 동작은 별도로 확인해야 합니다.")
         self.wizard_title.set(titles[step-1])
         self.wizard_subtitle.set(subtitles[step-1])
         for page in self.pages:
@@ -1512,14 +1513,14 @@ class WizardApp(BuilderApp):
         self._wizard_sd = None
         self.mode_var.set("install")
         self.existing_var.set(False)
-        self.badge_var.set("SD 카드 없이 PC에만 설치 파일을 만들어요")
-        self.current_markers.set("SD 카드는 바꾸지 않아요")
+        self.badge_var.set("SD 카드 없이 PC에서만 만들기")
+        self.current_markers.set("SD 카드 변경 없음")
         if self._advanced_open:
             self._wizard_toggle_advanced()
         self._wizard_show(2)
 
     def _wizard_browse_existing(self):
-        selected = filedialog.askdirectory(title="이미 만들어 둔 설치 파일 폴더 선택", mustexist=True)
+        selected = filedialog.askdirectory(title="기존 설치 파일 폴더 선택", mustexist=True)
         if selected:
             self.existing_path_var.set(selected)
 
@@ -1589,15 +1590,20 @@ class WizardApp(BuilderApp):
             if name == "DISABLE_GCS_ONCE":
                 editable = idle and install and not self._pc_only and self._disable_once_offered()
             else:
-                editable = idle and (install or recovery) and not (name != "KEEP_INSTALLER" and states.get(name) == "active")
+                editable = idle and (install or recovery) and not (name not in ("KEEP_INSTALLER", "GCS_DIAG") and states.get(name) == "active")
             control.configure(state="normal" if editable else "disabled")
         for btn in (self.check_btn, self.logs_btn):
             btn.configure(state="normal" if idle and self._wizard_sd is not None else "disabled")
         self.issue_btn.configure(state="normal" if idle else "disabled")
         self.advanced_btn.configure(state="normal" if idle and not self._pc_only else "disabled")
-        self.open_btn.configure(state="normal" if idle and self._last_output else "disabled")
-        self.preserved_btn.configure(state="normal" if idle and self._last_preserved_output else "disabled")
-        self.backup_btn.configure(state="normal" if idle and self._last_write_backup else "disabled")
+        for btn, available, padx in (
+                (self.open_btn, bool(self._last_output), (0, 5)),
+                (self.preserved_btn, bool(self._last_preserved_output), (0, 5)),
+                (self.backup_btn, bool(self._last_write_backup), 0)):
+            btn.configure(state="normal" if idle and available else "disabled")
+            btn.pack_forget()
+            if available:
+                btn.pack(side="left", padx=padx)
         self.prev_btn.configure(state="normal" if idle and 1 < step < 4 else "disabled")
         label = "다음 →"
         if step == 1:
@@ -1626,9 +1632,9 @@ class WizardApp(BuilderApp):
         self._wizard_plan = None
         self.g80_hint.configure(foreground="#555555")
         if not self.g80_var.get().strip() or not self.out_var.get().strip():
-            self.g80_check_var.set("공식 G80 펌웨어 폴더와 PC 저장 폴더를 골라 주세요.")
+            self.g80_check_var.set("공식 G80 펌웨어 폴더와 PC 저장 폴더를 선택하세요.")
         else:
-            self.g80_check_var.set("입력한 경로를 확인하는 중…")
+            self.g80_check_var.set("경로 확인 중…")
             self._validation_after = self.after(250, self._queue_validation)
         if self._wizard_step == 3 and not self._pc_only and (self.mode_var.get() == "recovery" or self.existing_var.get()):
             self._wizard_update_summary()
@@ -1665,16 +1671,16 @@ class WizardApp(BuilderApp):
         self._pc_only = False
         self.existing_var.set(False)
         self.badge_var.set("SD 카드를 찾는 중…")
-        self.sd_status_var.set("PC에 꽂힌 SD 카드를 찾고 있어요.")
+        self.sd_status_var.set("연결된 SD 카드 확인 중…")
         self.sd_state_var.set("찾는 중…")
         self.sd_backup_var.set("—")
-        self.sd_next_var.set("SD 카드를 찾으면 여기에 다음에 할 일을 알려 드려요.")
+        self.sd_next_var.set("SD 카드를 선택하세요.")
         self._wizard_read_job("scan", scan_removable_sd)
 
     def _wizard_manual_sd(self):
         if not self._wizard_idle():
             return
-        path = filedialog.askdirectory(title="사용할 SD 카드의 최상위 폴더 선택", mustexist=True)
+        path = filedialog.askdirectory(title="SD 카드 최상위 폴더 선택", mustexist=True)
         if path:
             self.sd_var.set(path)
             self._wizard_inspect()
@@ -1686,11 +1692,11 @@ class WizardApp(BuilderApp):
         if not selection:
             return
         self._wizard_sd = self._wizard_plan = None
-        self.badge_var.set("SD 상태를 확인하는 중…")
-        self.sd_status_var.set("카드 종류와 지금 상태를 읽고 있어요. 잠시만요.")
+        self.badge_var.set("SD 상태 확인 중…")
+        self.sd_status_var.set("SD 종류와 상태 확인 중…")
         self.sd_state_var.set("확인 중…")
         self.sd_backup_var.set("확인 중…")
-        self.sd_next_var.set("확인을 마치면 알려 드려요.")
+        self.sd_next_var.set("확인 중…")
         self._wizard_read_job("inspect", lambda: inspect_wizard_sd(selection))
 
     def _wizard_accept_snapshot(self, sd):
@@ -1701,17 +1707,17 @@ class WizardApp(BuilderApp):
         states = sd.markers.states if sd.markers else {}
         active = ", ".join(f"{MARKER_LABELS.get(name, name)} ({name})"
                            for name, state in states.items() if state == "active") or "없음"
-        self.current_markers.set("지금 켜져 있는 옵션: " + active)
-        kind = {"map": "순정 지도가 들어 있는 SD", "blank": "빈 SD (설치 파일만 넣는 카드)",
-                "package": "이미 설치 파일이 있던 SD"}.get(sd.target.kind, "설치 파일을 자동으로 쓰지 않는 카드") if sd.target else "설치 파일을 자동으로 쓰지 않는 카드"
-        self.sd_status_var.set(f"{sd.root} · {kind}" + (f"\n확인이 필요한 점: {sd.warning}" if sd.warning else ""))
+        self.current_markers.set("켜진 옵션: " + active)
+        kind = {"map": "순정 지도 SD", "blank": "빈 SD",
+                "package": "설치 파일 SD"}.get(sd.target.kind, "자동 쓰기 불가 SD") if sd.target else "자동 쓰기 불가 SD"
+        self.sd_status_var.set(f"{sd.root} · {kind}" + (f"\n확인 필요: {sd.warning}" if sd.warning else ""))
         current, backup, nxt = wizard_sd_guide(sd)
         self.sd_state_var.set(current)
         self.sd_backup_var.set(backup)
         self.sd_next_var.set(nxt)
         self.mode_var.set("install" if self._wizard_can_install() else "recovery")
-        patched = sd.badge.startswith("이미 설치")
-        self.install_radio.configure(text="업데이트 / 다시 설치" if patched else "설치 / 업데이트 (추천)",
+        patched = sd.badge == BADGE_INSTALLED
+        self.install_radio.configure(text="업데이트 / 재설치" if patched else "설치 / 업데이트 (권장)",
             style="Wizard.Secondary.TRadiobutton" if patched else "Wizard.Primary.TRadiobutton")
         self.recovery_radio.configure(style="Wizard.Secondary.TRadiobutton")
         self.recovery_var.set("DISABLE_GCS")
@@ -1725,14 +1731,14 @@ class WizardApp(BuilderApp):
         sd = self._wizard_sd
         if self._pc_only:
             if not self._builder_input_ok:
-                raise ValueError("공식 G80 펌웨어 폴더와 PC 저장 폴더를 다시 확인해 주세요.")
+                raise ValueError("공식 G80 펌웨어 폴더와 PC 저장 폴더를 확인하세요.")
             return WizardPlan(None, "pc", "", self.g80_var.get().strip(), self.out_var.get().strip(), self._selected_dpi(), ())
         if sd is None or not sd.writable:
-            raise ValueError("쓰기 가능한 SD 카드를 먼저 선택해 주세요.")
+            raise ValueError("쓰기 가능한 SD 카드를 먼저 선택하세요.")
         mode = self.mode_var.get()
         existing = mode == "install" and self.existing_var.get()
         if mode == "install" and not existing and not self._builder_input_ok:
-            raise ValueError("공식 G80 펌웨어 폴더와 PC 저장 폴더를 다시 확인해 주세요.")
+            raise ValueError("공식 G80 펌웨어 폴더와 PC 저장 폴더를 확인하세요.")
         recovery = self.recovery_var.get()
         flags = {n: v.get() for n, v in self.flag_vars.items()}
         flags["DISABLE_GCS_ONCE"] = self.disable_once_var.get()
@@ -1740,7 +1746,7 @@ class WizardApp(BuilderApp):
         if existing:
             source = self.existing_path_var.get().strip()
             if not source:
-                raise ValueError("이미 만들어 둔 설치 파일 폴더를 선택해 주세요.")
+                raise ValueError("기존 설치 파일 폴더를 선택하세요.")
             return WizardPlan(sd, "existing", recovery, source, "", None, ops)
         return WizardPlan(sd, mode, recovery, self.g80_var.get().strip(), self.out_var.get().strip(),
                           self._selected_dpi() if mode == "install" else None, ops)
@@ -1775,11 +1781,11 @@ class WizardApp(BuilderApp):
             if plan.mode == "pc":
                 title = "PC에 설치 파일 만들기"
             elif plan.mode == "recovery" and plan.recovery == "UNINSTALL_GCS":
-                title = "처음 순정 상태로 되돌리기 — 되돌리기 어려워요"
+                title = "완전 복원 — 되돌리기 어려움"
             else:
                 title = "SD 카드에 쓰기"
             if not messagebox.askyesno(title, wizard_summary(plan) +
-                "\n\n이대로 진행할까요?\nPC에서 준비가 끝나도 실제 차에서 잘 되는지는 직접 확인해야 해요.",
+                "\n\n이대로 진행할까요?\n차량 동작은 직접 확인해야 합니다.",
                 default=messagebox.NO):
                 return
             self._wizard_execute(plan)
@@ -1801,11 +1807,16 @@ class WizardApp(BuilderApp):
         self._last_write_backup = None
         self._cancel_validation()
         self._wizard_show(4)
-        self.status_var.set("작업을 준비하는 중이에요…")
+        self.progress_status_label.pack(anchor="w", pady=(0, 8), before=self.progress)
+        self.status_var.set("작업 준비 중…")
         self.preserved_var.set("")
         self.progress["value"] = 0
         self.next_steps_var.set("")
         self.next_steps_frame.pack_forget()
+        self.details_toggle.pack_forget()
+        self.details_frame.pack_forget()
+        self._details_open = False
+        self.details_toggle.configure(text="▸ 폴더 · 로그 보기")
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
@@ -1821,10 +1832,10 @@ class WizardApp(BuilderApp):
         selected = self._wizard_sd
         def worker():
             if _sd_volume_info(selected.root)[:2] != (selected.root, selected.serial):
-                raise ValueError("SD 카드가 바뀌었어요. 다시 확인해 주세요.")
+                raise ValueError("SD 카드가 바뀌었습니다. 다시 확인하세요.")
             result = check_sd_card(selected.root)
             if _sd_volume_info(selected.root)[:2] != (selected.root, selected.serial):
-                raise ValueError("SD 카드가 바뀌었어요. 다시 확인해 주세요.")
+                raise ValueError("SD 카드가 바뀌었습니다. 다시 확인하세요.")
             return result
         self._wizard_read_job("diagnostic", worker)
 
@@ -1838,13 +1849,13 @@ class WizardApp(BuilderApp):
             return
         def worker():
             if _sd_volume_info(selected.root)[:2] != (selected.root, selected.serial):
-                raise ValueError("SD 카드가 바뀌었어요. 다시 확인해 주세요.")
+                raise ValueError("SD 카드가 바뀌었습니다. 다시 확인하세요.")
             output = Path(chosen).resolve()
             if selected.root == output or selected.root in output.parents:
-                raise ValueError("로그 ZIP은 SD 카드가 아닌 PC 폴더에 저장해 주세요.")
+                raise ValueError("로그 ZIP은 SD가 아닌 PC 폴더에 저장하세요.")
             result = collect_bug_report_zip(selected.root, output, sanitize=True)
             if _sd_volume_info(selected.root)[:2] != (selected.root, selected.serial):
-                raise ValueError(f"수집 중 SD 카드가 바뀌었어요. 이 로그 ZIP은 공유하지 말고 다시 확인해 주세요: {output}")
+                raise ValueError(f"수집 중 SD 카드가 바뀌었습니다. 이 로그 ZIP은 공유하지 말고 다시 확인하세요: {output}")
             return result
         self._wizard_read_job("logzip", worker)
 
@@ -1872,23 +1883,31 @@ class WizardApp(BuilderApp):
                      (f"보존된 폴더: {result.preserved}\n" if result.preserved else "") +
                      (f"SD 백업 폴더: {result.copied.backup}\n" if result.copied and result.copied.backup else ""))
             if result.error:
-                self.status_var.set("작업을 멈췄어요. SD 카드 상태를 다시 확인해 주세요.")
+                self.status_var.set("작업 중단 — SD 상태를 다시 확인하세요.")
                 self.preserved_var.set(paths + result.error)
                 self._append_log("[오류] " + result.error)
-                messagebox.showerror("작업을 멈췄어요",
-                    paths + result.error + "\n\n확인이 끝나지 않았으니 이 SD 카드를 차에 꽂지 마세요.")
+                self.details_toggle.configure(text="▾ 폴더 · 로그 보기")
+                self.details_toggle.pack(anchor="w", pady=(4, 2))
+                if not self._details_open:
+                    self._wizard_toggle_details()
+                messagebox.showerror("작업 중단",
+                    paths + result.error + "\n\n확인이 끝나지 않았습니다. 이 SD를 차에 꽂지 마세요.")
             else:
                 self.progress["value"] = 100
-                self.status_var.set("준비가 끝났어요. 아래 '다음에 차에서 할 일'을 확인해 주세요.")
+                self.status_var.set("")
+                self.progress_status_label.pack_forget()
                 self.preserved_var.set(paths)
-                self.wizard_title.set("4. 준비가 끝났어요")
-                self.wizard_subtitle.set("아래 '다음에 차에서 할 일'을 순서대로 따라 해 주세요.")
+                self.wizard_title.set("4. 완료")
+                self.wizard_subtitle.set("")
                 plan = self._wizard_active_plan
                 if plan is not None:
                     self.next_steps_var.set(wizard_next_steps(plan))
-                    self.next_steps_frame.pack(fill="x", pady=(4, 6), before=self.log_toggle)
-                messagebox.showinfo("준비 완료",
-                    "PC 준비를 마쳤어요. 차에 꽂기 전에 아래 '다음에 차에서 할 일'을 순서대로 확인해 주세요.")
+                    self.next_steps_frame.pack(fill="x", pady=(0, 8))
+                self._details_open = False
+                self.details_toggle.configure(text="▸ 폴더 · 로그 보기")
+                self.details_toggle.pack(anchor="w", pady=(4, 2))
+                self.details_frame.pack_forget()
+                messagebox.showinfo("완료", "PC 준비를 마쳤습니다. '차에서 할 일'을 확인하세요.")
             self._sync_update_controls()
             self._sync_direct_write_controls()
             self._offer_pending_release()
@@ -1903,45 +1922,45 @@ class WizardApp(BuilderApp):
             roots = result or []
             self.sd_combo.configure(values=roots)
             if error:
-                self.badge_var.set("SD 카드를 확인하지 못했어요")
+                self.badge_var.set("SD 확인 실패")
                 self.sd_status_var.set(error)
-                self.sd_state_var.set("확인하지 못했어요.")
+                self.sd_state_var.set("확인 실패")
                 self.sd_backup_var.set("—")
-                self.sd_next_var.set("SD 카드를 다시 꽂고 [새로 고침]을 눌러 주세요.")
+                self.sd_next_var.set("SD를 다시 꽂고 [새로 고침]을 누르세요.")
             elif roots:
                 old = self.sd_var.get()
                 selected = old if old in roots else roots[0] if len(roots) == 1 else ""
                 self.sd_var.set(selected)
-                self.badge_var.set("SD 카드를 골라 주세요")
-                self.sd_status_var.set("목록에서 사용할 SD 카드를 선택해 주세요.")
+                self.badge_var.set("SD 카드 선택")
+                self.sd_status_var.set("목록에서 사용할 SD 카드를 선택하세요.")
                 if selected:
                     self._wizard_inspect()
                     return True
             else:
                 self.sd_var.set("")
-                self.badge_var.set("아직 SD 카드가 보이지 않아요")
-                self.sd_status_var.set("카드를 PC에 꽂고 [새로 고침]을 눌러 주세요. 카드가 안 보이면 [직접 선택…]으로 찾아보세요.")
-                self.sd_state_var.set("SD 카드를 찾지 못했어요.")
+                self.badge_var.set("SD 카드 없음")
+                self.sd_status_var.set("SD를 PC에 꽂고 [새로 고침]을 누르세요. 안 보이면 [직접 선택…].")
+                self.sd_state_var.set("SD 카드 없음")
                 self.sd_backup_var.set("—")
-                self.sd_next_var.set("SD 카드를 PC에 꽂은 뒤 [새로 고침]을 눌러 주세요.")
+                self.sd_next_var.set("SD를 PC에 꽂고 [새로 고침]을 누르세요.")
         elif kind == "wizard_inspect":
             if error:
-                self.badge_var.set("SD 카드를 확인하지 못했어요")
+                self.badge_var.set("SD 확인 실패")
                 self.sd_status_var.set(error)
                 self._wizard_sd = None
-                self.sd_state_var.set("확인하지 못했어요.")
+                self.sd_state_var.set("확인 실패")
                 self.sd_backup_var.set("—")
-                self.sd_next_var.set("SD 카드를 다시 꽂고 [새로 고침]을 눌러 주세요.")
+                self.sd_next_var.set("SD를 다시 꽂고 [새로 고침]을 누르세요.")
             else:
                 self._wizard_accept_snapshot(result)
         elif error:
-            messagebox.showerror("점검·로그 수집이 안 됐어요", error)
+            messagebox.showerror("점검·로그 수집 실패", error)
         elif kind == "wizard_diagnostic":
             ok, lines = result
             (messagebox.showinfo if ok else messagebox.showwarning)("SD 검사 결과", "\n".join(lines))
         else:
             path, included = result
-            messagebox.showinfo("진단 로그 ZIP 완료", f"전화번호 자동 가림 · {len(included)}개 파일\n{path}")
+            messagebox.showinfo("진단 로그 ZIP 완료", f"전화번호 마스킹 · {len(included)}개 파일\n{path}")
         self._sync_update_controls()
         self._validate_g80_hint()
         self._sync_direct_write_controls()
