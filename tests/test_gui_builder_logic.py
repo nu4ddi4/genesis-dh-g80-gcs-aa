@@ -43,11 +43,7 @@ class GuiLogicTests(unittest.TestCase):
         app._sd_marker_vars = {name: Mock() for name, _, _ in gui.SD_MARKER_ROWS}
         app._sync_sd_controls = Mock()
         app._update_checking = False
-        app._update_downloading = False
-        app._update_applying = False
-        app._pending_release = None
-        app._last_update_release = None
-        app._offered_versions = set()
+        app._pending_update_url = None
         app.update_btn = Mock()
         app.update_status_var = Mock()
         app._validation_after = None
@@ -281,61 +277,31 @@ class GuiLogicTests(unittest.TestCase):
         self.assertIsNone(a._sd_snapshot)
         self.assertFalse(a._sd_busy)
 
-    def test_update_offer_deferred_during_sd_job(self):
+    def test_manual_link_deferred_during_sd_job(self):
         a = self.app
         a._sd_busy = True
-        release = types.SimpleNamespace(version="27.1.3")
-        with patch.object(a, "_offer_release") as offer:
-            a._handle_update_check(False, release, None)
-            self.assertIs(a._pending_release, release)
-            offer.assert_not_called()
+        release = self._release()
+        with patch.object(gui.webbrowser, "open", return_value=True) as browser:
+            a._handle_update_check(True, release, None)
+            self.assertEqual(a._pending_update_url, release.release_url)
+            browser.assert_not_called()
             a._sd_busy = False
             a._offer_pending_release()
-            offer.assert_called_once_with(release)
+            browser.assert_called_once_with(release.release_url)
+            a._offer_pending_release()
+            browser.assert_called_once()
 
-    def test_apply_update_dispatches_before_tk(self):
-        with patch.object(gui, "WizardApp") as builder, \
-             patch.object(gui, "run_apply_update", return_value=0) as helper:
-            self.assertEqual(gui.main(["--apply-update", "a" * 32]), 0)
-            helper.assert_called_once_with(["a" * 32])
+    def test_legacy_helper_modes_fail_closed_before_tk(self):
+        with patch.object(gui, "WizardApp") as builder:
+            for args in (["--apply-update", "a" * 32], ["--apply-update"],
+                         ["--update-started", "a" * 32], ["--unknown"], ["--apply-update=bad"]):
+                self.assertEqual(gui.main(args), 2)
             builder.assert_not_called()
 
-    def test_bad_helper_command_does_not_start_gui(self):
-        with patch.object(gui, "WizardApp") as builder, \
-             patch.object(gui, "run_apply_update", return_value=2) as helper:
-            self.assertEqual(gui.main(["--apply-update"]), 2)
-            self.assertEqual(gui.main(["--unknown", "--apply-update"]), 2)
-            self.assertEqual(gui.main(["--apply-update=bad"]), 2)
-            helper.assert_called_once_with([])
-            builder.assert_not_called()
-
-    def test_relaunched_gui_signals_only_after_tk_initialization(self):
-        token = "a" * 32
-        with patch.object(gui, "WizardApp") as builder, \
-             patch.object(gui, "can_auto_update", return_value=True), \
-             patch.object(gui, "signal_update_started") as signal:
-            instance = builder.return_value
-            instance.mainloop.side_effect = lambda: instance.after_idle.call_args.args[0]()
-            self.assertEqual(gui.main(["--update-started", token]), 0)
-            builder.assert_called_once()
-            signal.assert_called_once_with(token)
-            instance.destroy.assert_not_called()
-
-    def test_relaunched_gui_bad_health_marker_exits(self):
-        with patch.object(gui, "WizardApp") as builder, \
-             patch.object(gui, "can_auto_update", return_value=True), \
-             patch.object(gui, "signal_update_started", side_effect=RuntimeError("invalid marker")):
-            instance = builder.return_value
-            instance.mainloop.side_effect = lambda: instance.after_idle.call_args.args[0]()
-            self.assertEqual(gui.main(["--update-started", "a" * 32]), 1)
-            instance.destroy.assert_called_once()
-
-    def test_relaunched_gui_requires_exact_token_and_frozen_windows(self):
-        with patch.object(gui, "WizardApp") as builder, \
-             patch.object(gui, "can_auto_update", return_value=False):
-            self.assertEqual(gui.main(["--update-started", "a" * 32]), 2)
-            self.assertEqual(gui.main(["--update-started", "bad"]), 2)
-            builder.assert_not_called()
+    def test_normal_gui_starts_without_helper(self):
+        with patch.object(gui, "WizardApp") as builder:
+            self.assertEqual(gui.main([]), 0)
+            builder.return_value.mainloop.assert_called_once()
 
     def test_retained_helper_cannot_open_normal_builder(self):
         with patch.object(gui, "WizardApp") as builder, \
@@ -419,123 +385,74 @@ class GuiLogicTests(unittest.TestCase):
             warning.assert_not_called()
         self.assertFalse(a._update_checking)
 
-    def test_declined_windows_offer_does_not_download(self):
-        a = self.app
-        with patch.object(gui, "can_auto_update", return_value=True), \
-             patch.object(gui.messagebox, "askyesno", return_value=False), \
-             patch.object(gui, "prepare_update") as download, patch.object(gui.threading, "Thread") as thread:
-            a._offer_release(self._release())
-            download.assert_not_called()
-            thread.assert_not_called()
-        self.assertFalse(a._update_downloading)
-
-    def test_source_offer_only_opens_release_page_after_consent(self):
+    def test_startup_new_release_is_banner_only(self):
         a = self.app
         release = self._release()
-        with patch.object(gui, "can_auto_update", return_value=False), \
-             patch.object(gui.messagebox, "askyesno", return_value=True), \
-             patch.object(gui, "prepare_update") as download, patch.object(gui.webbrowser, "open") as browser:
-            a._offer_release(release)
-            download.assert_not_called()
+        with patch.object(gui.webbrowser, "open") as browser, \
+             patch.object(gui.messagebox, "askyesno") as ask, \
+             patch.object(gui.threading, "Thread") as worker:
+            a._handle_update_check(False, release, None)
+            self.assertIn(release.version, a.update_status_var.set.call_args.args[0])
+            browser.assert_not_called()
+            ask.assert_not_called()
+            worker.assert_not_called()
+            self.assertIsNone(a._pending_update_url)
+
+    def test_manual_check_opens_release_only(self):
+        a = self.app
+        release = self._release()
+        with patch.object(gui.webbrowser, "open", return_value=True) as browser, \
+             patch.object(gui.threading, "Thread") as worker, \
+             patch.object(gui.messagebox, "askyesno") as ask:
+            a._handle_update_check(True, release, None)
             browser.assert_called_once_with(release.release_url)
+            worker.assert_not_called()
+            ask.assert_not_called()
 
-    def test_new_release_deferred_during_build(self):
+    def test_manual_no_update_or_offline_opens_official_list(self):
+        for error in (None, "offline"):
+            with self.subTest(error=error), patch.object(gui.webbrowser, "open", return_value=True) as browser:
+                self.app._handle_update_check(True, None, error)
+                browser.assert_called_once_with(gui.RELEASES_URL)
+
+    def test_unexpected_release_url_opens_fixed_repository(self):
+        release = self._release()
+        release.release_url = "https://untrusted.invalid/releases/tag/v1.2.4"
+        with patch.object(gui.webbrowser, "open", return_value=True) as browser:
+            self.app._handle_update_check(True, release, None)
+            browser.assert_called_once_with(gui.RELEASES_URL)
+
+    def test_startup_check_during_build_does_not_queue_browser(self):
+        self.app._running = True
+        with patch.object(gui.webbrowser, "open") as browser:
+            self.app._handle_update_check(False, self._release(), None)
+            self.app._running = False
+            self.app._offer_pending_release()
+            browser.assert_not_called()
+
+    def test_manual_link_opens_after_build_result_modal(self):
         a = self.app
         a._running = True
         release = self._release()
-        with patch.object(gui.messagebox, "askyesno") as confirm:
-            a._handle_update_check(False, release, None)
-            confirm.assert_not_called()
-        self.assertIs(a._pending_release, release)
-
-    def test_deferred_offer_after_each_result_modal_and_not_repeated(self):
-        for kind, payload in (("done", "package"),
-                              ("publish_error", types.SimpleNamespace(staging=Path("saved"))),
-                              ("error", "failed")):
-            with self.subTest(kind=kind):
-                self.setUp()
-                a = self.app
-                a._running = True
-                release = self._release()
-                a._handle_update_check(False, release, None)
-                a._events = queue.Queue()
-                a._events.put((kind, payload))
-                a._set_running = Mock(side_effect=lambda value: setattr(a, "_running", value))
-                a._remember_preserved_output = Mock()
-                a._append_log = Mock()
-                a.progress = {"value": 0}
-                a.status_var = Mock()
-                calls = []
-                def result_popup(*args, **kwargs):
-                    calls.append(args[0])
-                    return False
-                with patch.object(gui, "can_auto_update", return_value=True), \
-                     patch.object(gui.messagebox, "askyesno", side_effect=result_popup), \
-                     patch.object(gui.messagebox, "showerror", side_effect=result_popup):
-                    a._poll_events()
-                    self.assertEqual(len(calls), 2)
-                    self.assertEqual(calls[1], "새 안정 버전")
-                    self.assertNotEqual(calls[0], calls[1])
-                    self.assertIsNone(a._pending_release)
-                    self.assertIn(release.version, a._offered_versions)
-                    a._running = True
-                    a._handle_update_check(False, release, None)
-                    a._events.put((kind, payload))
-                    a._poll_events()
-                    self.assertEqual(len(calls), 3)  # result only
-                    a._handle_update_check(True, release, None)
-                    self.assertEqual(len(calls), 4)  # explicit manual retry still works
-
-    def test_deferred_accepted_offer_is_consumed(self):
-        a = self.app
-        release = self._release()
-        a._running = True
-        a._handle_update_check(False, release, None)
-        a._running = False
-        with patch.object(gui, "can_auto_update", return_value=True), \
-             patch.object(gui.messagebox, "askyesno", return_value=True) as ask, \
-             patch.object(gui.threading, "Thread") as thread:
-            a._offer_pending_release()
-            self.assertIsNone(a._pending_release)
-            self.assertTrue(a._update_downloading)
-            thread.return_value.start.assert_called_once()
-            a._update_downloading = False
-            a._running = True
-            a._handle_update_check(False, release, None)
-            a._running = False
-            a._offer_pending_release()
-            ask.assert_called_once()
-            thread.assert_called_once()
-
-    def test_failed_helper_retains_verified_staging(self):
-        a = self.app
+        a._handle_update_check(True, release, None)
         a._events = queue.Queue()
-        a._update_downloading = True
-        prepared = types.SimpleNamespace(staged_path=Path("verified.pending"))
-        def run_worker(*args, **kwargs):
-            kwargs["target"]()
-            return Mock()
-        with patch.object(gui.messagebox, "askyesno", return_value=True), \
-             patch.object(gui, "launch_update_helper", side_effect=RuntimeError("policy")), \
-             patch.object(gui, "discard_prepared_update") as discard, \
-             patch.object(gui.threading, "Thread", side_effect=run_worker):
-            a._handle_prepared_update(prepared)
-            discard.assert_not_called()
-        kind, error = a._events.get_nowait()
-        self.assertEqual(kind, "update_error")
-        self.assertIn("verified.pending", error)
+        a._events.put(("done", "package"))
+        a._set_running = Mock(side_effect=lambda value: setattr(a, "_running", value))
+        a._append_log = Mock()
+        a.progress = {"value": 0}
+        a.status_var = Mock()
+        order = []
+        with patch.object(gui.messagebox, "askyesno", side_effect=lambda *_a, **_kw: order.append("result") or False), \
+             patch.object(gui.webbrowser, "open", side_effect=lambda *_a: order.append("browser") or True):
+            a._poll_events()
+        self.assertEqual(order, ["result", "browser"])
+        self.assertIsNone(a._pending_update_url)
 
-    def test_verified_download_decline_never_launches_helper(self):
-        a = self.app
-        a._update_downloading = True
-        prepared = Mock()
-        with patch.object(gui.messagebox, "askyesno", return_value=False), \
-             patch.object(gui, "discard_prepared_update") as discard, \
-             patch.object(gui, "launch_update_helper") as launch:
-            a._handle_prepared_update(prepared)
-            discard.assert_called_once_with(prepared)
-            launch.assert_not_called()
-        self.assertFalse(a._update_downloading)
+    def test_browser_failure_is_nonfatal(self):
+        with patch.object(gui.webbrowser, "open", return_value=False), \
+             patch.object(gui.messagebox, "showwarning") as warning:
+            self.app._handle_update_check(True, self._release(), None)
+            warning.assert_called_once()
 
 
 if __name__ == "__main__":
