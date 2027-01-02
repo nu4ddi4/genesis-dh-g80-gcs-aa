@@ -59,6 +59,52 @@ class Guard(unittest.TestCase):
     def journal(self, phase):
         (self.rec / "pending").write_text(phase + "\n")
 
+    def test_bad_counter_never_activates(self):
+        self.generation(self.ov, "current", "")
+        self.assert_active(self.boot(), False)
+        self.assertTrue((self.rec / "hold").exists())
+
+    def test_invalid_trial_counter_blocks_swap(self):
+        self.generation(self.ov, "known")
+        self.generation(self.new, "candidate", "bad")
+        self.assert_active(self.boot(), False)
+        self.assertEqual(self.name(self.ov), "known")
+
+    def test_limit_on_both_generations_stays_stock(self):
+        self.generation(self.ov, "current", "3")
+        self.generation(self.old, "previous", "3")
+        self.assert_active(self.boot(), False)
+        self.assert_active(self.boot(), False)
+
+    def test_unwritable_health_record_retains_journal(self):
+        self.generation(self.new, "first")
+        self.assert_active(self.boot())
+        (self.ov / ".healthy_v1").mkdir()
+        self.assertNotEqual(self.boot("confirm").returncode, 0)
+        self.assertTrue((self.rec / "pending").exists())
+        self.assert_active(self.boot(), False)
+
+    def test_disable_defers_pending_and_reset(self):
+        self.generation(self.new, "first")
+        self.assert_active(self.boot())
+        disable = self.sd / "DISABLE_GCS.TXT"
+        reset = self.sd / "RESET_GCS_WATCHDOG"
+        disable.touch()
+        reset.touch()
+        self.assert_active(self.boot(), False)
+        self.assertTrue(reset.exists() and (self.rec / "pending").exists())
+        self.assertFalse(self.token.exists())
+
+    def test_reset_does_not_repeat(self):
+        self.generation(self.ov, "known", "3")
+        marker = self.sd / "RESET_GCS_WATCHDOG.txt"
+        marker.touch()
+        self.assert_active(self.boot())
+        (self.ov / ".boot_fail_count").write_text("3\n")
+        self.assert_active(self.boot(), False)
+        marker.touch()
+        self.assert_active(self.boot())
+
     def test_success_keeps_prior_and_requires_confirmation(self):
         self.generation(self.ov, "known")
         self.generation(self.new, "candidate")
@@ -167,6 +213,39 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.name(self.new), "candidate")
         self.assertFalse(self.old.exists())
 
+    def simulate_remount(self, writable_attempts):
+        code = GUARD.read_text()
+        helper = code[code.index("restore_root_ro()"):code.index("uninstall()")]
+        self.assertIn("/proc/mounts", helper)
+        # No mount command reaches the host. Simulate a successful command
+        # with a still-writable root and check the kernel state independently.
+        script = """
+attempts=0
+mount() {
+    attempts=$((attempts+1))
+    mode=rw
+    if [ "$attempts" -gt "$limit" ]; then mode=ro; fi
+    printf 'rootfs / rootfs rw 0 0\\n/dev/root / ext4 %s,noatime 0 0\\n' "$mode" > mounts
+}
+sleep() { :; }
+log() { :; }
+limit=$1
+""" + helper.replace("/proc/mounts", "mounts") + """
+restore_root_ro
+rc=$?
+echo "$attempts"
+exit "$rc"
+"""
+        result = subprocess.run(["dash", "-c", script, "fixture", str(writable_attempts)],
+                                cwd=self.root, capture_output=True, text=True, timeout=5)
+        return result.returncode, int(result.stdout)
+
+    def test_remount_retries_transient_writable_root(self):
+        self.assertEqual(self.simulate_remount(1), (0, 2))
+
+    def test_remount_persistent_failure_is_bounded(self):
+        self.assertEqual(self.simulate_remount(99), (1, 4))
+
     def test_uninstall_bad_backup_preserves_all_state(self):
         self.generation(self.ov, "known")
         self.generation(self.new, "candidate")
@@ -178,13 +257,29 @@ class Guard(unittest.TestCase):
         self.assertIn("hook", self.rc.read_text())
         self.assertTrue(self.backup.exists() and self.ov.exists() and self.new.exists())
 
+    def test_uninstall_preserves_conflicting_evidence(self):
+        self.rc.write_text("#!/bin/sh\n# hook\n")
+        self.backup.write_text("#!/bin/sh\nexit 0\n")
+        (self.rec / "rc.sysinit.orig.md5").write_text(md5(self.backup) + "\n")
+        saved = self.rc.with_name("rc.sysinit.dh_pre_uninstall")
+        saved.write_text("other evidence")
+        (self.sd / "UNINSTALL_GCS").touch()
+        self.assert_active(self.boot(), False)
+        self.assertEqual(saved.read_text(), "other evidence")
+        self.assertIn("hook", self.rc.read_text())
+        self.assertTrue((self.rec / "hold").exists())
+
     def test_uninstall_verified_before_success(self):
         self.generation(self.ov, "known")
         self.rc.write_text("#!/bin/sh\n# hook\n")
         self.backup.write_text("#!/bin/sh\nexit 0\n")
         (self.rec / "rc.sysinit.orig.md5").write_text(md5(self.backup) + "\n")
         (self.sd / "UNINSTALL_GCS").touch()
-        self.assert_active(self.boot(), False)
+        with self.rc.open() as parent:
+            self.assert_active(self.boot(), False)
+            saved = self.rc.with_name("rc.sysinit.dh_pre_uninstall")
+            self.assertEqual(saved.stat().st_ino, os.fstat(parent.fileno()).st_ino)
+            self.assertIn("hook", saved.read_text())
         self.assertEqual(self.rc.read_bytes(), self.backup.read_bytes())
         self.assertIn("verified", (self.rec / "last_result").read_text())
         self.assertTrue(self.ov.exists())  # deliberately retained recovery evidence

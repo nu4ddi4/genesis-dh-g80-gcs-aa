@@ -17,9 +17,9 @@ MD5_G80_PATCH_V3_TAR="baa83f3df74adcf612cfe86bf2481e5a"
 MD5_G80_MANUAL_TAR="f35ebfcf0c4de6a1627734961a5948a7"
 MD5_AA_HUD_BRIDGE_SO="ecbf04ec95c837979660c92bbaf15e18"
 MD5_NAVI_TBT_GUARD_SO="f615395a31650fa0a19efb5e92ea64a1"
-MD5_BOOT_HOOK_SH="d7ecb20f1eb583ba2451e75a7ff22bb7"
+MD5_BOOT_HOOK_SH="beffc1704e41bc9fb04a34c06dd7ebd5"
 MD5_POST_BOOT_SH="0996019045d1b0fcf8bfea6fd052d2ee"
-MD5_RECOVERY_GUARD_SH="1515050acb9077aeb34076639526e548"
+MD5_RECOVERY_GUARD_SH="483a14bb5271407c22ddcb2c1e615267"
 
 LOCK_DIR="/tmp/dh_gcs_v1_install.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -68,13 +68,18 @@ fi
     { log "FATAL: an update is pending; resolve it before installing"; exit 1; }
 [ ! -e "${OV}_failed" ] && [ ! -e "${OV}_failed_stage" ] ||
     { log "FATAL: failed generation retained; review/clean it before another install"; exit 1; }
+awk -v data="/usr_data" '$2 == data { found=1 } END { exit !found }' /proc/mounts ||
+    { log "FATAL: /usr_data not mounted; refusing to stage on root"; exit 1; }
 AVAIL_KB=$(df -k /usr_data 2>/dev/null | awk 'NR==2 {print $4}')
 case "$AVAIL_KB" in ''|*[!0-9]*) log "FATAL: could not verify free space"; exit 1 ;; esac
 RECLAIM_KB=0
 # Explicit new installation may reclaim the *older* rollback generation only
 # after the active generation was acknowledged and still matches its manifest.
 if [ -d "${OV}_old" ]; then
-    if [ -s "$OV/.healthy_v1" ] && [ "$(cat "$OV/.healthy_v1")" = "$(cat "$OV/.ready_v1" 2>/dev/null)" ] &&
+    pin=$(awk 'NF==2 {print $2}' "$OV/.ready_v1" 2>/dev/null)
+    if [ -n "$pin" ] && [ "$(md5sum "$OV/.recovery.md5" 2>/dev/null | awk '{print $1}')" = "$pin" ] &&
+        [ "$(cat "$OV/.boot_fail_count" 2>/dev/null)" = 0 ] &&
+        [ -s "$OV/.healthy_v1" ] && [ "$(cat "$OV/.healthy_v1")" = "$(cat "$OV/.ready_v1" 2>/dev/null)" ] &&
         (cd "$OV" && md5sum -c .recovery.md5 >/dev/null 2>&1); then
         RECLAIM_KB=$(du -sk "${OV}_old" 2>/dev/null | awk '{print $1}')
         case "$RECLAIM_KB" in ''|*[!0-9]*) exit 1 ;; esac
@@ -137,9 +142,11 @@ fi
 log "Step 1: ALL 23 payload files passed MD5 verification!"
 
 # Step 2: The current generation is never deleted or modified here.
-if [ -d "${OV}_old" ]; then
+retire_old() {
     rm -rf "${OV}_old" && sync || { log "FATAL: old backup cleanup failed"; exit 1; }
-fi
+}
+# Keep the rollback copy through staging whenever it fits alongside the candidate.
+if [ "$AVAIL_KB" -lt 1200000 ] && [ -d "${OV}_old" ]; then retire_old; fi
 rm -rf "$TARGET" && mkdir -p "$TARGET/app" "$TARGET/g80_src" "$TARGET/qt4_imports" "$TARGET/extra_libs" "$TARGET/usr_sbin" ||
     { log "FATAL: cannot create staging directory"; exit 1; }
 stage_or_fail() { "$@" || { log "FATAL: staging command failed: $1"; exit 1; }; }
@@ -371,7 +378,7 @@ GUARD="$REC/boot_recovery.sh"
 [ -s "$RC" ] && /bin/dash -n "$RC" || { log "FATAL: invalid factory startup file"; exit 1; }
 mkdir -p "$REC" && chmod 700 "$REC" || exit 1
 if [ -e "$GUARD" ]; then
-    [ ! -L "$GUARD" ] && verify_md5 "$GUARD" "$MD5_RECOVERY_GUARD_SH" ||
+    [ -x "$GUARD" ] && [ ! -L "$GUARD" ] && verify_md5 "$GUARD" "$MD5_RECOVERY_GUARD_SH" ||
         { log "FATAL: recovery guard differs; dedicated migration required"; exit 1; }
 else
     stage_or_fail cp -f "$OUTBASE/recovery_guard_v1.sh" "$GUARD.tmp"
@@ -381,6 +388,11 @@ else
 fi
 # A foreign patch in rc.sysinit must be removed first; only exact known
 # legacy line can be replaced. Never append a second competing hook.
+awk -v old="$OLD_LINE" -v new="$HOOK_LINE" '
+    $0 == old || $0 == new { known++; next }
+    /dh_gcs_v1|dh_gcs_recovery|dh_proj_overlay|\/rw_data\/(aahu|dhcp|imirror)/ { foreign=1 }
+    END { if (foreign || known > 1) exit 1 }
+' "$RC" || { log "FATAL: competing or duplicate startup hook"; exit 1; }
 if grep -Fqx "$HOOK_LINE" "$RC"; then
     [ -s "$RC_ORIG" ] && [ -s "$REC/rc.sysinit.orig.md5" ] &&
         verify_md5 "$RC_ORIG" "$(cat "$REC/rc.sysinit.orig.md5")" ||
@@ -394,8 +406,6 @@ else
           $0 == old { print new; n++; next } { print }
           END { if (n != 1) exit 1 }
         ' "$RC" > /tmp/rc.sysinit.recovery || exit 1
-    elif grep -Eq 'dh_gcs_v1|dh_gcs_recovery|dh_proj_overlay|/rw_data/(aahu|dhcp)' "$RC"; then
-        log "FATAL: foreign startup hook detected; restore factory firmware first"; exit 1
     else
         [ ! -e "$RC_ORIG" ] || { log "FATAL: unexpected old backup; preserve it for review"; exit 1; }
         cp -f "$RC" /tmp/rc.sysinit.recovery &&
@@ -426,6 +436,7 @@ else
 fi
 
 # Arm candidate only after backup, guard and root hook are verified.
+if [ "$RECLAIM_KB" -gt 0 ] && [ -d "${OV}_old" ]; then retire_old; fi
 manifest_md5=$(md5sum "$TARGET/.recovery.md5" | awk '{print $1}')
 [ -n "$manifest_md5" ] && printf '%s %s\n' "v1.2.3_recovery_$(date +%Y%m%d_%H%M%S)_$$" "$manifest_md5" > "$TARGET/.ready_v1.tmp" &&
     sync && mv -f "$TARGET/.ready_v1.tmp" "$TARGET/.ready_v1" && sync ||

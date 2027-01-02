@@ -59,11 +59,15 @@ done
 MOUNTS=""
 is_mounted() { awk -v p="$1" '$2 == p { found=1 } END { exit !found }' /proc/mounts; }
 rollback_mounts() {
+    unwind_failed=0
     for dst in $MOUNTS; do
         if ! umount "$dst" 2>/dev/null; then
+            unwind_failed=1
             klog "FATAL: could not unwind $dst; next boot must use stock."
         fi
     done
+    # Signal a possible mixed state after trying every owned mount.
+    [ "$unwind_failed" = 0 ] || exit 2
 }
 mount_required() {
     src=$1 dst=$2

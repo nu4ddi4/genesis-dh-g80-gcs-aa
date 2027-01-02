@@ -78,6 +78,7 @@
 python3 tests/test_builder_render.py
 python3 tests/test_recovery_guard.py
 python3 tests/test_recovery_activation.py
+python3 tests/test_recovery_install.py
 for f in installer/*.sh installer/AppUpgrade; do sh -n "$f" && dash -n "$f" || exit; done
 python3 -m py_compile tools/*.py
 ```

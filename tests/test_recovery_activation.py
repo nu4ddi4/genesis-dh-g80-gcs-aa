@@ -25,11 +25,12 @@ is_mounted() { grep -Fxq "$1" mounts 2>/dev/null; }
 mount() {
     [ "$1" = --bind ] || exit 99
     printf 'mount %s\\n' "$3" >> history
-    [ "$MODE" = fail ] && [ "$3" = c ] && return 1
+    [ "$MODE" != ok ] && [ "$3" = c ] && return 1
     printf '%s\\n' "$3" >> mounts
 }
 umount() {
     printf 'umount %s\\n' "$1" >> history
+    [ "$MODE" = busy ] && [ "$1" = b ] && return 1
     grep -Fvx "$1" mounts > mounts.new || :
     mv mounts.new mounts
 }
@@ -49,6 +50,9 @@ printf 'done\\n' >> history
 
     def test_failure_unmounts_only_owned_mounts_in_reverse(self):
         self.assertEqual(self.simulate("fail"), (1, ["mount a", "mount b", "mount c", "umount b", "umount a"], []))
+
+    def test_busy_unmount_signals_mixed_state_and_continues(self):
+        self.assertEqual(self.simulate("busy"), (2, ["mount a", "mount b", "mount c", "umount b", "umount a"], ["b"]))
 
     def test_foreign_mount_is_not_unmounted(self):
         self.assertEqual(self.simulate("occupied"), (1, ["mount a", "umount a"], ["b"]))

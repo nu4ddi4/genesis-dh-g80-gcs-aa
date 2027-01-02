@@ -30,6 +30,8 @@ log() {
 }
 durable() {
     # Flush before and after the same-filesystem rename; never acknowledge a failed write.
+    # mv treats an existing directory as a destination container.
+    [ ! -d "$1" ] && [ ! -L "$1" ] && [ ! -L "$1.tmp" ] &&
     (umask 077; printf '%s\n' "$2" > "$1.tmp") && sync &&
         mv -f "$1.tmp" "$1" && sync
 }
@@ -48,6 +50,11 @@ valid() {
         [ -x "$d/post_boot.sh" ] &&
         (cd "$d" && md5sum -c .recovery.md5 >/dev/null 2>&1) &&
         /bin/dash -n "$d/boot_hook.sh" && /bin/dash -n "$d/post_boot.sh"
+}
+bootable() {
+    valid "$1" || return 1
+    count=$(cat "$1/.boot_fail_count" 2>/dev/null) || return 1
+    case "$count" in 0|1|2) return 0 ;; *) return 1 ;; esac
 }
 move() { [ ! -e "$2" ] && [ ! -L "$2" ] && mv "$1" "$2" && sync; }
 quarantine() {
@@ -99,6 +106,24 @@ retire_reset() {
     fi
     [ "$ok" = 1 ] && ! marker RESET_GCS_WATCHDOG reset_gcs_watchdog
 }
+# A successful copy alone does not mean the root filesystem is protected.
+# Ignore the kernel's synthetic rootfs entry. Never block boot indefinitely.
+restore_root_ro() {
+    attempt=1
+    while [ "$attempt" -le 4 ]; do
+        if mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null; then
+            if awk '$2 == "/" && $3 != "rootfs" { ro = ($4 ~ /(^|,)ro(,|$)/) }
+                    END { exit !ro }' /proc/mounts; then
+                return 0
+            fi
+        fi
+        [ "$attempt" -lt 4 ] || break
+        log "root read-only remount not confirmed; retry $attempt"
+        sleep 1
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
 uninstall() {
     # Do not remove ANY overlay or recovery file until the exact factory
     # backup is restored and verified. Keep recovery files as evidence.
@@ -112,14 +137,25 @@ uninstall() {
         mount -n -o remount,rw / 2>/dev/null || mount -o remount,rw / 2>/dev/null || return 1
     fi
     ok=0
-    if cp -pf "$bak" "$rc.recovery.tmp" && chmod 755 "$rc.recovery.tmp" &&
+    # rc.sysinit is still open by the parent shell. Replacing its last
+    # link can leave an orphan that prevents ext4 remount,ro until exit.
+    # Preserve that inode without changing the verified factory backup.
+    saved="$rc.dh_pre_uninstall"
+    if [ -f "$rc" ] && [ ! -L "$rc" ] && [ ! -L "$saved" ] &&
+        { [ "$rc" -ef "$saved" ] || { [ ! -e "$saved" ] && ln "$rc" "$saved"; }; } &&
+        cp -pf "$bak" "$rc.recovery.tmp" && chmod 755 "$rc.recovery.tmp" &&
         /bin/dash -n "$rc.recovery.tmp" && sync &&
         mv -f "$rc.recovery.tmp" "$rc" && sync &&
         [ "$(md5sum "$rc" | awk '{print $1}')" = "$want" ]; then
         ok=1
     fi
-    if [ -z "$ROOT" ]; then
-        mount -n -o remount,ro / 2>/dev/null || mount -o remount,ro / 2>/dev/null || ok=0
+    if [ -z "$ROOT" ] && ! restore_root_ro; then
+        if [ "$ok" = 1 ]; then
+            restore_error="factory startup verified but root read-only remount unconfirmed"
+        else
+            restore_error="factory restore and root read-only remount unconfirmed"
+        fi
+        return 1
     fi
     [ "$ok" = 1 ] || return 1
     durable "$G/last_result" "factory rc.sysinit restored and verified; recovery files retained" || return 1
@@ -136,7 +172,8 @@ if [ "$MODE" = confirm ]; then
 fi
 rm -f "$TOKEN" || exit 0
 if marker UNINSTALL_GCS uninstall_gcs; then
-    uninstall || hold "factory restore failed; backups preserved"
+    restore_error="factory restore failed; backups preserved"
+    uninstall || hold "$restore_error"
     exit 0
 fi
 if marker DISABLE_GCS disable_gcs; then
@@ -150,7 +187,7 @@ if marker RESET_GCS_WATCHDOG reset_gcs_watchdog; then
     if ! retire_reset; then hold "reset marker could not be retired"; exit 0; fi
     if valid "$OV"; then
         durable "$OV/.boot_fail_count" 0 || { hold "reset counter write failed"; exit 0; }
-    elif ! valid "${OV}_new"; then
+    elif ! bootable "${OV}_new"; then
         hold "no verified generation to reset"; exit 0
     fi
     clear "$HOLD" || { hold "reset failed"; exit 0; }
@@ -163,7 +200,7 @@ if [ -z "$ROOT" ] && ! awk '$2 == "/navi" { found=1 } END { exit !found }' /proc
 fi
 
 if [ -e "${OV}_new/.ready_v1" ]; then
-    if ! valid "${OV}_new"; then
+    if ! bootable "${OV}_new"; then
         hold "candidate checksum or script verification failed"; exit 0
     fi
     [ ! -e "${OV}_old" ] && [ ! -L "${OV}_old" ] ||
@@ -185,11 +222,8 @@ fi
 if [ ! -e "$OV" ] && [ ! -L "$OV" ] && [ ! -e "$PENDING" ] && [ ! -e "${OV}_old" ]; then
     log "no armed generation; stock requested"; exit 0
 fi
-bad=0
-valid "$OV" || bad=1
-[ "$(cat "$OV/.boot_fail_count" 2>/dev/null)" = 3 ] && bad=1
-if [ "$bad" = 1 ]; then
-    if [ ! -e "$PENDING" ] && valid "${OV}_old"; then
+if ! bootable "$OV"; then
+    if [ ! -e "$PENDING" ] && bootable "${OV}_old"; then
         durable "$PENDING" previous && restore_interrupted ||
             { hold "could not roll back invalid active generation"; exit 0; }
     elif [ -e "$PENDING" ]; then
@@ -203,8 +237,12 @@ if [ "$MODE" = test ]; then
     exit 0
 fi
 # Guard does not alter any factory file during ordinary boot. No forced reboot.
-if ! GCS_RECOVERY_ACTIVE=1 /bin/sh "$OV/boot_hook.sh"; then
-    if [ -f "$PENDING" ]; then
+GCS_RECOVERY_ACTIVE=1 /bin/sh "$OV/boot_hook.sh"
+activation_rc=$?
+if [ "$activation_rc" -ne 0 ]; then
+    if [ "$activation_rc" = 2 ]; then
+        hold "mount rollback incomplete or hook error; mixed state possible"
+    elif [ -f "$PENDING" ]; then
         log "trial activation failed; journal retained for next boot rollback"
     elif valid "${OV}_old"; then
         durable "$PENDING" previous || hold "cannot record previous-generation fallback"
