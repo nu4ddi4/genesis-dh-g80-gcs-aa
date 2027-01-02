@@ -2,10 +2,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from builder_workflow import (FIRMWARE_NAME, REQUIRED_FILES, SUPPORTED_VERSION,
+from builder_workflow import (FIRMWARE_NAME, PUBLISH_RETRY_DELAYS, REQUIRED_FILES, SUPPORTED_VERSION,
+                              VerifiedPackagePublishError,
                               build_verified_package, select_firmware, validate_output_parent)
 
 
@@ -94,6 +95,54 @@ class WorkflowTests(unittest.TestCase):
             build_verified_package(self.source, self.out, None, build=broken, progress=lambda *_: None)
         self.assertEqual(list(self.out.iterdir()), [first])
         self.assertTrue((first / "verified.txt").is_file())
+
+    def test_publish_permission_error_retries_then_succeeds(self):
+        original_rename = Path.rename
+        attempts = []
+
+        def flaky_rename(src, dst):
+            attempts.append((src, dst))
+            if len(attempts) <= 2:
+                raise PermissionError("simulated Defender file lock")
+            return original_rename(src, dst)
+
+        with patch.object(Path, "rename", autospec=True, side_effect=flaky_rename), \
+             patch("builder_workflow.time.sleep") as sleep:
+            result = build_verified_package(self.source, self.out, None, build=self.fake_build, progress=lambda *_: None)
+        self.assertEqual(len(attempts), 3)
+        self.assertTrue(all(pair == attempts[0] for pair in attempts))
+        self.assertEqual(sleep.call_args_list, [call(n) for n in PUBLISH_RETRY_DELAYS[:2]])
+        self.assertTrue((result / "verified.txt").is_file())
+        self.assertEqual(list(self.out.iterdir()), [result])
+
+    def test_publish_permission_error_exhausted_preserves_verified_package(self):
+        first = build_verified_package(self.source, self.out, None, build=self.fake_build, progress=lambda *_: None)
+        with patch.object(Path, "rename", autospec=True, side_effect=PermissionError("persistent lock")) as rename, \
+             patch("builder_workflow.time.sleep") as sleep:
+            with self.assertRaises(VerifiedPackagePublishError) as caught:
+                build_verified_package(self.source, self.out, None, build=self.fake_build, progress=lambda *_: None)
+        error = caught.exception
+        self.assertEqual(rename.call_count, len(PUBLISH_RETRY_DELAYS) + 1)
+        self.assertEqual(sleep.call_args_list, [call(n) for n in PUBLISH_RETRY_DELAYS])
+        self.assertIsInstance(error.__cause__, PermissionError)
+        self.assertTrue(error.staging.name.startswith(".building_"))
+        self.assertIn(str(error.staging), str(error))
+        self.assertIn(str(error.final), str(error))
+        self.assertEqual((error.staging / "verified.txt").read_text(), "mock")
+        self.assertTrue((error.staging / "INSTALL_GCS_V1").is_file())
+        self.assertFalse(error.final.exists())
+        self.assertEqual(set(self.out.iterdir()), {first, error.staging})
+        self.assertTrue((first / "verified.txt").is_file())
+
+    def test_other_publish_error_preserves_without_permission_retries(self):
+        with patch.object(Path, "rename", autospec=True, side_effect=OSError("publish I/O error")) as rename, \
+             patch("builder_workflow.time.sleep") as sleep:
+            with self.assertRaises(VerifiedPackagePublishError) as caught:
+                build_verified_package(self.source, self.out, None, build=self.fake_build, progress=lambda *_: None)
+        rename.assert_called_once()
+        sleep.assert_not_called()
+        self.assertTrue((caught.exception.staging / "verified.txt").is_file())
+        self.assertFalse(caught.exception.final.exists())
 
 
 if __name__ == "__main__":

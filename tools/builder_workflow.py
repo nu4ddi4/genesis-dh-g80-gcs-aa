@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,19 @@ SUPPORTED_VERSION = "DHPE.KOR.SOP.03.057"
 FIRMWARE_NAME = "GENESIS_G80_2018_DIS_GCS"
 REQUIRED_FILES = ("AppUpgrade", ".lge.upgrade.xml", "BIN/APPNAVI", "HU/images/NP/rootfs.img")
 MIN_FREE_BYTES = 1024 ** 3
+# Four retries, with bounded backoff for Windows file sharing violations.
+PUBLISH_RETRY_DELAYS = (0.15, 0.30, 0.60, 1.20)
+
+
+class VerifiedPackagePublishError(RuntimeError):
+    """Build passed verification, but the final directory name could not be published."""
+
+    def __init__(self, staging: Path, final: Path, cause: OSError):
+        self.staging = staging
+        self.final = final
+        super().__init__(f"23/23 검증은 완료되었으나 완성 폴더로 이동하지 못했습니다.\n"
+                         f"검증된 파일 보존 위치: {staging}\n목표 폴더: {final}\n"
+                         f"파일 잠금이나 접근 권한을 확인하고 PC에서 수동 점검하세요.\n상세: {cause}")
 
 
 def select_firmware(selection: str | Path) -> tuple[Path, str]:
@@ -79,20 +93,30 @@ def build_verified_package(source: Path, parent: Path, dpi: int | None, *, build
     source, _ = select_firmware(source)
     parent = validate_output_parent(parent, source)
     parent.mkdir(parents=True, exist_ok=True)
-    # A unique staging directory is never a valid SD output. Publish only after
-    # the existing builder reports successful payload verification.
+    # A unique staging directory is not published as a usable package until
+    # the existing builder has verified every payload.
     prefix = datetime.now().strftime("DH_GCS_%Y%m%d_%H%M%S")
     staging = Path(tempfile.mkdtemp(prefix=".building_", dir=parent))
     final = parent / (prefix + "_" + uuid.uuid4().hex[:8])
-    published = False
     try:
         build(g80_dir=source, out_dir=staging, bridge_dir=None, aa_dpi=dpi, progress_cb=progress)
-        if final.exists():
-            raise FileExistsError("새 출력 폴더 이름이 충돌했습니다. 다시 시도하세요.")
-        staging.rename(final)
-        published = True
-        return final
-    finally:
-        if not published:
-            # Only remove the unique temporary directory we created ourselves.
-            shutil.rmtree(staging, ignore_errors=True)
+    except BaseException:
+        # Build itself failed: only remove our own unverified temporary directory.
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    # From here the contents were verified. Never delete them on a publish
+    # failure (Defender/Search may hold files open on Windows).
+    try:
+        for attempt in range(len(PUBLISH_RETRY_DELAYS) + 1):
+            if final.exists():
+                raise FileExistsError("새 출력 폴더 이름이 충돌했습니다.")
+            try:
+                staging.rename(final)
+                return final
+            except PermissionError:
+                if attempt == len(PUBLISH_RETRY_DELAYS):
+                    raise
+                time.sleep(PUBLISH_RETRY_DELAYS[attempt])
+    except OSError as exc:
+        raise VerifiedPackagePublishError(staging, final, exc) from exc

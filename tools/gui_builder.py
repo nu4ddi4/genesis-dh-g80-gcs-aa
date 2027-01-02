@@ -25,7 +25,9 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from build_sd_native import run_build  # noqa: E402
-from builder_workflow import build_verified_package, select_firmware, validate_output_parent  # noqa: E402
+from builder_workflow import (  # noqa: E402
+    VerifiedPackagePublishError, build_verified_package, select_firmware, validate_output_parent,
+)
 from collect_logs import check_sd_card, collect_bug_report_zip, create_gcs_diag_marker  # noqa: E402
 
 APP_TITLE = "제네시스 DH 안드로이드 오토 · SD 패키지 준비 (개발판)"
@@ -65,6 +67,9 @@ class BuilderApp(tk.Tk):
 
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
         self._running = False
+        self._validation_after: str | None = None
+        self._validation_generation = 0
+        self._validation_requests: queue.Queue[tuple[int, str, str]] = queue.Queue(maxsize=1)
         self._last_output: Path | None = None
         self._mutable_controls: list[ttk.Widget] = []
         documents = Path.home() / "Documents"
@@ -78,6 +83,7 @@ class BuilderApp(tk.Tk):
         self.g80_check_var = tk.StringVar(value="")
 
         self._build_ui()
+        threading.Thread(target=self._validation_worker, daemon=True).start()
         self.g80_var.trace_add("write", lambda *_: self._validate_g80_hint())
         self.out_var.trace_add("write", lambda *_: self._validate_g80_hint())
         self._validate_g80_hint()
@@ -262,23 +268,65 @@ class BuilderApp(tk.Tk):
                 return val
         return None
 
+    def _cancel_validation(self) -> None:
+        if self._validation_after is not None:
+            self.after_cancel(self._validation_after)
+            self._validation_after = None
+        self._validation_generation += 1
+
     def _validate_g80_hint(self) -> None:
+        """Debounce edits and avoid filesystem calls on Tk's event thread."""
         if self._running:
             return
+        self._cancel_validation()
+        self.build_btn.configure(state="disabled")
+        self.g80_hint.configure(foreground="#555555")
+        if not self.g80_var.get().strip():
+            self.g80_check_var.set("공식 G80 2018 펌웨어 폴더를 선택해 주세요.")
+            return
+        if not self.out_var.get().strip():
+            self.g80_check_var.set("PC 저장 폴더를 선택해 주세요.")
+            return
+        self.g80_check_var.set("입력 경로 확인 중…")
+        self._validation_after = self.after(250, self._queue_validation)
+
+    def _queue_validation(self) -> None:
+        self._validation_after = None
+        if self._running:
+            return
+        request = (self._validation_generation, self.g80_var.get(), self.out_var.get())
+        # Keep only the newest waiting request. One daemon worker is sufficient
+        # even if a sleeping/network drive blocks an earlier check.
         try:
-            source, version = select_firmware(self.g80_var.get())
-            validate_output_parent(self.out_var.get(), source)
-        except (ValueError, OSError) as exc:
-            self.g80_hint.configure(foreground="#a33b00")
-            self.g80_check_var.set(str(exc))
-            self.build_btn.configure(state="disabled")
-        else:
-            self.g80_hint.configure(foreground="#0a7d32")
-            self.g80_check_var.set(f"지원 버전 확인: {version} · 필수 파일 4개 확인 (전체 무결성은 생성 중 검사)")
-            self.build_btn.configure(state="normal")
+            self._validation_requests.get_nowait()
+        except queue.Empty:
+            pass
+        self._validation_requests.put_nowait(request)
+
+    def _validation_worker(self) -> None:
+        while True:
+            generation, source_text, output_text = self._validation_requests.get()
+            try:
+                source, version = select_firmware(source_text)
+                validate_output_parent(output_text, source)
+                ok = True
+                hint = f"지원 버전 확인: {version} · 필수 파일 4개 확인 (전체 무결성은 생성 중 검사)"
+            except Exception as exc:
+                ok = False
+                hint = str(exc) or "경로를 확인하지 못했습니다."
+            self._events.put(("validation", (generation, ok, hint)))
+
+    def _apply_validation(self, generation: int, ok: bool, hint: str) -> None:
+        if self._running or generation != self._validation_generation:
+            return
+        self.g80_hint.configure(foreground="#0a7d32" if ok else "#a33b00")
+        self.g80_check_var.set(hint)
+        self.build_btn.configure(state="normal" if ok else "disabled")
 
     def _set_running(self, running: bool) -> None:
         self._running = running
+        if running:
+            self._cancel_validation()
         for control in self._mutable_controls:
             control.configure(state="disabled" if running else "normal")
         self.dpi_combo.configure(state="disabled" if running else "readonly")
@@ -295,8 +343,16 @@ class BuilderApp(tk.Tk):
 
     def _on_close(self) -> None:
         if self._running:
-            messagebox.showinfo("생성 진행 중", "검증이 완료될 때까지 기다려 주세요. 차량/SD에는 쓰지 않으며 완성본만 공개됩니다.")
-            return
+            if not messagebox.askyesno(
+                "생성 진행 중 · 강제 종료?",
+                "정상 생성 중에는 완료될 때까지 기다리는 것을 권장합니다.\n\n"
+                "응답이 장시간 멈춘 경우에만 강제 종료하세요. 미완성 .building_ 폴더가 남을 수 있으며 "
+                "검증 확인 없이 사용하지 마세요. 기존 완성 패키지와 순정 펌웨어는 유지됩니다.\n\n"
+                "정말 강제 종료하시겠습니까?",
+                default=messagebox.NO,
+            ):
+                return
+        self._cancel_validation()
         self.destroy()
 
     def _show_recovery(self) -> None:
@@ -317,8 +373,12 @@ class BuilderApp(tk.Tk):
         if self._running:
             return
         try:
-            source, version = select_firmware(self.g80_var.get())
-            parent = validate_output_parent(self.out_var.get(), source)
+            # Snapshot only strings here; verify again in the build thread.
+            # Filesystem calls can block if a drive goes asleep after preview.
+            source_text = self.g80_var.get().strip()
+            output_text = self.out_var.get().strip()
+            if not source_text or not output_text:
+                raise ValueError("펌웨어 및 PC 저장 폴더를 선택해 주세요.")
             aa_dpi = self._selected_dpi()
         except (ValueError, OSError) as exc:
             messagebox.showerror("입력 확인", str(exc))
@@ -329,18 +389,23 @@ class BuilderApp(tk.Tk):
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
         self.status_var.set("1/6 · 공식 펌웨어 확인 중")
-        self._append_log(f"선택한 펌웨어: {version} ({source})")
-        self._append_log(f"PC 저장 위치: {parent}")
+        self._append_log(f"선택한 펌웨어 경로: {source_text}")
+        self._append_log(f"PC 저장 위치: {output_text}")
 
         def worker() -> None:
             try:
-                result = build_verified_package(source, parent, aa_dpi, build=run_build,
+                result = build_verified_package(Path(source_text), Path(output_text), aa_dpi,
+                    build=run_build,
                     progress=lambda pct, msg: self._events.put(("progress", (pct, msg))))
                 self._events.put(("done", result))
+            except VerifiedPackagePublishError as exc:
+                self._events.put(("publish_error", exc))
             except Exception as exc:
                 self._events.put(("error", str(exc)))
 
-        threading.Thread(target=worker, daemon=False).start()
+        # After explicit force-exit confirmation, this worker cannot keep the
+        # process alive indefinitely. Unpublished folders are never auto-used.
+        threading.Thread(target=worker, daemon=True).start()
 
     def _poll_events(self) -> None:
         stages = ("공식 펌웨어 확인", "펌웨어 읽기", "패치 파일 생성",
@@ -350,7 +415,9 @@ class BuilderApp(tk.Tk):
                 kind, payload = self._events.get_nowait()
             except queue.Empty:
                 break
-            if kind == "progress":
+            if kind == "validation":
+                self._apply_validation(*payload)
+            elif kind == "progress":
                 pct, msg = payload
                 self.progress["value"] = min(99, max(float(self.progress["value"]), pct))
                 self._append_log(msg)
@@ -368,6 +435,13 @@ class BuilderApp(tk.Tk):
                     "이것은 PC용 검증 결과이며 실차 설치 승인은 아닙니다. 순정 SD를 보존하세요.\n\n"
                     "완성 폴더를 열까요?"):
                     self._open_last_output()
+            elif kind == "publish_error":
+                self._set_running(False)
+                self.status_var.set("23/23 검증 완료 · 폴더 이동 실패, 검증본 보존")
+                self._append_log(f"\n[PUBLISH ERROR] {payload}")
+                if messagebox.askyesno("검증본 보존됨",
+                    f"{payload}\n\n이것은 실차 설치 승인이 아닙니다. 검증본 폴더를 열까요?"):
+                    open_folder(payload.staging)
             elif kind == "error":
                 self._set_running(False)
                 self.status_var.set("생성 실패 · 완성본으로 저장하지 않았습니다")
