@@ -452,7 +452,7 @@ $parentExited = $false
 $handoffCommitted = $false
 try {
     $folder = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Target))
-    foreach ($path in @($Staged, $Ready, $Go, $Backup, $AtomicBackup, $RestoreTemp, $FailedNew)) {
+    foreach ($path in @($Staged, $Ready, $Go, ($Go + '.tmp'), $Backup, $AtomicBackup, $RestoreTemp, $FailedNew)) {
         if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($path)) -ne $folder) {
             throw "Paths must be in the same directory"
         }
@@ -463,7 +463,7 @@ try {
     if ([IO.Path]::GetFileName($Staged) -notmatch '^\.GenesisDH-update-[0-9a-f]{32}\.pending$') {
         throw "Invalid staged filename"
     }
-    foreach ($path in @($Ready, $Go, $Backup, $AtomicBackup, $RestoreTemp, $FailedNew)) {
+    foreach ($path in @($Ready, $Go, ($Go + '.tmp'), $Backup, $AtomicBackup, $RestoreTemp, $FailedNew)) {
         if (Test-Path -LiteralPath $path) { throw "Update path already exists: $path" }
     }
     if (-not (MatchHash $Target $OldHash) -or -not (MatchHash $Staged $NewHash)) {
@@ -500,6 +500,14 @@ try {
         throw "Replacement did not verify"
     }
     StartBuilder
+    # Commit point: no recovery path removes handshake or backup files.
+    foreach ($marker in @($Ready, $Go, ($Go + '.tmp'))) {
+        try {
+            if (Test-Path -LiteralPath $marker -PathType Leaf) {
+                Remove-Item -LiteralPath $marker -ErrorAction Stop
+            }
+        } catch { Write-Output "Handshake marker cleanup failed: $marker : $_" }
+    }
     Write-Output "Update complete; previous EXE retained at $Backup"
     exit 0
 } catch {

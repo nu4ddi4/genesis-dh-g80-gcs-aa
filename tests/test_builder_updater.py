@@ -195,7 +195,14 @@ class ManifestAndDownloadTests(unittest.TestCase):
         self.assertIn("[IO.File]::Copy($Target, $Backup, $false)", u._HELPER)
         self.assertIn("$parent.WaitForExit(120000)", u._HELPER)
         self.assertIn("RestoreOld", u._HELPER)
-        self.assertNotIn("Remove-Item", u._HELPER)
+        # Marker-only cleanup is after successful restart, never in rollback.
+        success = u._HELPER.split("    StartBuilder\n    # Commit point:")[1]
+        cleanup, failure = success.split('    exit 0\n} catch {', 1)
+        self.assertIn("@($Ready, $Go, ($Go + '.tmp'))", cleanup)
+        self.assertEqual(u._HELPER.count("Remove-Item"), 1)
+        self.assertIn("Remove-Item -LiteralPath $marker -ErrorAction Stop", cleanup)
+        self.assertNotIn("Remove-Item", failure)
+        self.assertNotIn("Remove-Item -LiteralPath $Backup", cleanup)
         self.assertNotIn("Set-ExecutionPolicy", u._HELPER)
 
 

@@ -63,6 +63,9 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Validate stable tag against Windows builder version
+        run: python tools/check_release_version.py "$env:GITHUB_REF"
+
       - name: Download compiled i386 bridges into prebuilt/
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -76,7 +79,7 @@ jobs:
 
       - name: Syntax-check Python builder modules
         run: |
-          python -m py_compile tools/native_extractor.py tools/build_sd_native.py tools/collect_logs.py tools/gui_builder.py tools/builder_workflow.py
+          python -m py_compile tools/native_extractor.py tools/build_sd_native.py tools/collect_logs.py tools/gui_builder.py tools/builder_workflow.py tools/builder_updater.py tools/check_release_version.py
 
       - name: Build GenesisDH_Builder.exe (PyInstaller single-file GUI)
         run: |
@@ -114,10 +117,18 @@ jobs:
         shell: bash
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
+          KIND="$(python tools/check_release_version.py "$GITHUB_REF")"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release_out/* --clobber
-          else
-            gh release create "$TAG" release_out/* \
-              --title "$TAG — Genesis DH -> G80 2018 GCS + AA Builder" \
-              --generate-notes
+            echo "Refusing to modify existing release: $TAG" >&2
+            exit 1
           fi
+          FLAGS=(--generate-notes)
+          if [[ "$KIND" == "prerelease" ]]; then
+            FLAGS+=(--prerelease --latest=false --notes "Development preview: physical vehicle installation, SD/power-loss behavior and real PyInstaller updater replacement have not been validated. Not approved for vehicle installation. Unsigned EXE may trigger SmartScreen.")
+          elif [[ "$KIND" != "stable" ]]; then
+            echo "Unexpected release kind: $KIND" >&2
+            exit 1
+          fi
+          gh release create "$TAG" release_out/* \
+            --verify-tag --title "$TAG — Genesis DH -> G80 2018 GCS + AA Builder" \
+            "${FLAGS[@]}"

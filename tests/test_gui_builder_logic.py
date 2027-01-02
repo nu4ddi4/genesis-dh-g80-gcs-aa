@@ -34,6 +34,8 @@ class GuiLogicTests(unittest.TestCase):
         app._update_downloading = False
         app._update_applying = False
         app._pending_release = None
+        app._last_update_release = None
+        app._offered_versions = set()
         app.update_btn = Mock()
         app.update_status_var = Mock()
         app._validation_after = None
@@ -153,6 +155,83 @@ class GuiLogicTests(unittest.TestCase):
             a._handle_update_check(False, release, None)
             confirm.assert_not_called()
         self.assertIs(a._pending_release, release)
+
+    def test_deferred_offer_after_each_result_modal_and_not_repeated(self):
+        for kind, payload in (("done", "package"),
+                              ("publish_error", types.SimpleNamespace(staging=Path("saved"))),
+                              ("error", "failed")):
+            with self.subTest(kind=kind):
+                self.setUp()
+                a = self.app
+                a._running = True
+                release = self._release()
+                a._handle_update_check(False, release, None)
+                a._events = queue.Queue()
+                a._events.put((kind, payload))
+                a._set_running = Mock(side_effect=lambda value: setattr(a, "_running", value))
+                a._remember_preserved_output = Mock()
+                a._append_log = Mock()
+                a.progress = {"value": 0}
+                a.status_var = Mock()
+                calls = []
+                def result_popup(*args, **kwargs):
+                    calls.append(args[0])
+                    return False
+                with patch.object(gui, "can_auto_update", return_value=True), \
+                     patch.object(gui.messagebox, "askyesno", side_effect=result_popup), \
+                     patch.object(gui.messagebox, "showerror", side_effect=result_popup):
+                    a._poll_events()
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[1], "새 안정 버전")
+                    self.assertNotEqual(calls[0], calls[1])
+                    self.assertIsNone(a._pending_release)
+                    self.assertIn(release.version, a._offered_versions)
+                    a._running = True
+                    a._handle_update_check(False, release, None)
+                    a._events.put((kind, payload))
+                    a._poll_events()
+                    self.assertEqual(len(calls), 3)  # result only
+                    a._handle_update_check(True, release, None)
+                    self.assertEqual(len(calls), 4)  # explicit manual retry still works
+
+    def test_deferred_accepted_offer_is_consumed(self):
+        a = self.app
+        release = self._release()
+        a._running = True
+        a._handle_update_check(False, release, None)
+        a._running = False
+        with patch.object(gui, "can_auto_update", return_value=True), \
+             patch.object(gui.messagebox, "askyesno", return_value=True) as ask, \
+             patch.object(gui.threading, "Thread") as thread:
+            a._offer_pending_release()
+            self.assertIsNone(a._pending_release)
+            self.assertTrue(a._update_downloading)
+            thread.return_value.start.assert_called_once()
+            a._update_downloading = False
+            a._running = True
+            a._handle_update_check(False, release, None)
+            a._running = False
+            a._offer_pending_release()
+            ask.assert_called_once()
+            thread.assert_called_once()
+
+    def test_failed_helper_retains_verified_staging(self):
+        a = self.app
+        a._events = queue.Queue()
+        a._update_downloading = True
+        prepared = types.SimpleNamespace(staged_path=Path("verified.pending"))
+        def run_worker(*args, **kwargs):
+            kwargs["target"]()
+            return Mock()
+        with patch.object(gui.messagebox, "askyesno", return_value=True), \
+             patch.object(gui, "launch_update_helper", side_effect=RuntimeError("policy")), \
+             patch.object(gui, "discard_prepared_update") as discard, \
+             patch.object(gui.threading, "Thread", side_effect=run_worker):
+            a._handle_prepared_update(prepared)
+            discard.assert_not_called()
+        kind, error = a._events.get_nowait()
+        self.assertEqual(kind, "update_error")
+        self.assertIn("verified.pending", error)
 
     def test_verified_download_decline_never_launches_helper(self):
         a = self.app

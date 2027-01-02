@@ -75,6 +75,8 @@ class BuilderApp(tk.Tk):
         self._update_downloading = False
         self._update_applying = False
         self._pending_release: ReleaseInfo | None = None
+        self._last_update_release: ReleaseInfo | None = None
+        self._offered_versions: set[str] = set()
         self._validation_after: str | None = None
         self._validation_generation = 0
         self._validation_requests: queue.Queue[tuple[int, str, str]] = queue.Queue(maxsize=1)
@@ -485,15 +487,31 @@ class BuilderApp(tk.Tk):
             if manual and not self._running:
                 messagebox.showinfo("업데이트 확인", "새 안정 버전이 없습니다.")
             return
-        self._pending_release = release
+        self._last_update_release = release
         self.update_status_var.set(f"현재 v{__version__} · 새 버전 v{release.version}")
-        if not self._running and not self._update_downloading:
+        if self._running or self._update_downloading:
+            if release.version not in self._offered_versions:
+                self._pending_release = release
+            return
+        if manual or release.version not in self._offered_versions:
+            self._offer_release(release)
+
+    def _offer_pending_release(self) -> None:
+        if self._running or self._update_downloading:
+            return
+        release, self._pending_release = self._pending_release, None
+        if release is not None and release.version not in self._offered_versions:
             self._offer_release(release)
 
     def _offer_release(self, release: ReleaseInfo) -> None:
         if self._running or self._update_downloading:
-            self._pending_release = release
+            if release.version not in self._offered_versions:
+                self._pending_release = release
             return
+        # Consume before showing the modal, regardless of the user's answer.
+        self._pending_release = None
+        self._last_update_release = release
+        self._offered_versions.add(release.version)
         notes = release.notes.strip()[:1200] or "변경 설명은 릴리스 페이지에서 확인할 수 있습니다."
         info = f"현재 v{__version__} → 새 버전 v{release.version}\n\n{notes}\n\n"
         if not can_auto_update():
@@ -549,11 +567,7 @@ class BuilderApp(tk.Tk):
                 log = launch_update_helper(prepared)
                 self._events.put(("update_helper_ready", log))
             except Exception as exc:
-                error = str(exc)
-                try:
-                    discard_prepared_update(prepared)
-                except Exception as cleanup_error:
-                    error += f"\n임시 파일 정리 실패: {cleanup_error}"
+                error = f"{exc}\n검증된 임시 파일 보존: {prepared.staged_path}"
                 self._events.put(("update_error", error))
 
         threading.Thread(target=apply_worker, daemon=True).start()
@@ -577,11 +591,11 @@ class BuilderApp(tk.Tk):
             elif kind == "update_error":
                 self._set_update_downloading(False)
                 self.update_status_var.set(f"현재 v{__version__} · 업데이트 실패")
-                if self._pending_release is not None:
+                if self._last_update_release is not None:
                     if messagebox.askyesno("업데이트 실패",
                         f"기존 EXE는 유지됩니다.\n\n{payload}\n\n공식 릴리스 페이지를 열까요?",
                         default=messagebox.NO):
-                        webbrowser.open(self._pending_release.release_url)
+                        webbrowser.open(self._last_update_release.release_url)
                 else:
                     messagebox.showerror("업데이트 실패", f"기존 EXE는 유지됩니다.\n\n{payload}")
             elif kind == "validation":
@@ -620,6 +634,9 @@ class BuilderApp(tk.Tk):
                     "공식 펌웨어 버전/다운로드 상태, 저장 공간, PC 경로를 확인하세요.\n"
                     "기존 완성 패키지는 그대로 유지됩니다. .building_ 임시 폴더가 남아 있으면 사용하지 마세요.\n\n"
                     f"상세 오류: {payload}")
+            # Result modals must have returned before offering a deferred update.
+            if kind in ("done", "publish_error", "error"):
+                self._offer_pending_release()
         self.after(100, self._poll_events)
 
 
