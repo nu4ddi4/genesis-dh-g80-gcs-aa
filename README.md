@@ -17,7 +17,7 @@ Open-source, **DMCA-safe** persistent overlay installer, native C HUD/cluster br
 - **Windows 1-Click GUI 빌더 (`GenesisDH_Builder.exe` — WSL/터미널 불필요)**
   - 순수 Python 기반 LGU RSA+AES 복호화 + Partclone v1 + 읽기 전용 Ext4 파서 (`tools/native_extractor.py`)
   - **임시 3.2 GB 이미지 미생성**, **WSL·Linux·관리자 권한 불필요**, 약 **20초** 만에 23/23 MD5 검증 SD 카드 패키지 생성
-  - GitHub Actions CI가 `libaa_hud_bridge.so`, `libnavi_tbt_guard.so`(오픈소스 MIT)와 `GenesisDH_Builder.exe`를 자동 빌드·테스트·배포
+  - GitHub Actions CI가 오픈소스 MIT 브리지 2개와 GenesisDH_Builder.exe를 자동 빌드·테스트합니다. 새 릴리스는 브리지를 내장한 EXE와 자동 업데이트 무결성 검사용 SHA256SUMS.txt만 게시합니다.
 - **Android Auto 화면 크기(DPI) 조절 (`v49` 신기능)**
   - `VideoSink::addSupportedConfiguration` 런타임 후킹으로 **100~260 DPI** 자유 조절 (`190`: 패치 기본값·추천, `240`: 순정 기본값, `160`: Coolwalk 넓은 분할화면)
   - GUI에서 프리셋 선택 가능, **설치 후에도 SD 카드 최상위 `AA_DPI.txt` 숫자만 바꾸면 재설치 없이 즉시 반영**
@@ -77,19 +77,22 @@ genesis-dh-g80-gcs-aa/
 
 1. 현대자동차 내비게이션 업데이터로 `GENESIS_G80_2018_DIS_GCS` 폴더를 다운로드합니다.
 2. 해당 개발 브랜치의 Windows EXE를 빌드한 뒤 실행합니다. 기존 upstream 릴리스 EXE에는 이 개발판 UX가 포함되어 있지 않습니다.
-3. 다운로드한 펌웨어 폴더 또는 그 상위 폴더를 선택합니다. 지원 버전과 필수 파일 4개를 확인합니다.
-4. PC 저장 위치를 선택하고 DPI(기본값 190 권장)를 설정한 뒤 **[SD 카드 패키지 생성]**을 클릭합니다.
-5. 23/23 MD5 검증이 끝나면 날짜가 포함된 새 완성 폴더를 엽니다. 이전 결과는 덮어쓰지 않으며 오류가 발생하면 완성본으로 저장하지 않습니다.
+3. **SD 선택:** 연결된 이동식 FAT32 드라이브 목록을 자동 검색합니다. 상태 배지, 활성 복구 마커 및 순정 AppUpgrade 백업 여부를 확인합니다. 직접 선택 및 새로 고침도 가능합니다. 순정 DH XML이 없는 경우 차량에서 업데이트가 인식되지 않을 수 있다는 경고를 표시합니다.
+4. **작업 선택:** 패치 설치/업데이트는 공식 G80 펌웨어 폴더, PC 검증본 저장 위치, DPI(기본값 190 권장)를 설정합니다. 기존 검증 패키지 사용도 선택할 수 있습니다. 복구는 임시 순정 부팅(DISABLE_GCS) 또는 완전 복원(UNINSTALL_GCS) 요청 중 선택하며 펌웨어 파일이 필요하지 않습니다.
+5. **확인 및 실행:** SD 드라이브, 변경 대상, 백업 예정 상태를 확인합니다. 고급 옵션은 접혀 있으며 KEEP_INSTALLER, RESET_GCS_WATCHDOG, GCS_DIAG를 명시적으로 선택할 수 있습니다. 모든 SD 변경은 기본값 아니오인 최종 확인을 거친 뒤 작업합니다. 진행률과 상세 로그를 표시하며 작업 중에는 다른 작업을 막습니다.
+6. SD 없이 PC 검증 패키지만 생성하려면 첫 화면의 보조 버튼을 사용합니다. 검증된 PC 패키지와 이전 SD 백업은 보존합니다.
+
+**SD에 바로 쓰기:** 새 버전은 PC 검증본을 먼저 생성하고 확인된 이동식 MBR/FAT32 SD(오프셋 0 초과, 타입 0B/0C)에 검증된 설치 파일만 복사합니다. 이미 생성한 PC 패키지도 재검증 후 복사할 수 있습니다. SD 자동 포맷은 하지 않으며, 카드 교체·검증되지 않은 충돌·공간 부족 시 중단합니다. 기존 순정 AppUpgrade 및 확인된 이전 설치 파일은 백업합니다.
 
 **지도 SD에 복사할 때:** 기존 순정 AppUpgrade가 있으면 먼저 AppUpgrade.stock.bak으로 복사해 보존하고 기존 백업을 덮어쓰지 마세요. MAP/DATA 없는 전용 업데이트 SD 또는 KEEP_INSTALLER 마커가 있는 SD는 설치 트리거를 재사용합니다.
 
 **개발판 주의:** 이 경로는 PC 패키지 준비 전용입니다. 실차 설치·복구 승인이 아니며 순정 SD와 공식 다운로드를 별도로 보존하세요. 빌드 중에는 입력 변경을 막고, 창 닫기는 확인합니다(기본값은 계속 기다리기). 검증 후 이동이 실패하면 보존 경로를 안내합니다. 기존 SD 점검과 로그 수집 기능은 유지됩니다.
 
-포크 자체 버전은 CalVer YY.M.N (현재 개발판 27.1.2), upstream 기준은 emrdole-kr v1.2.3으로 별도 표기합니다. 온라인 업데이트 개발판은 [동의 기반 업데이트 안내](docs/BUILDER_ONLINE_UPDATE.md)를 확인하세요.
+포크 자체 버전은 CalVer YY.M.N (현재 개발판 27.1.3), upstream 기준은 emrdole-kr v1.2.3으로 별도 표기합니다. 온라인 업데이트 개발판은 [동의 기반 업데이트 안내](docs/BUILDER_ONLINE_UPDATE.md)를 확인하세요.
 
-**SD 마커 관리:** 빌더의 별도 탭에서 차량용 SD 최상위를 선택하면 마커 상태를 표시합니다. Windows의 이동식 FAT32 루트 중 확인된 DH 지도/설치 패키지 카드만 변경할 수 있습니다. DISABLE_GCS·UNINSTALL_GCS·KEEP_INSTALLER는 생성/해제, RESET_GCS_WATCHDOG·GCS_DIAG는 생성합니다. 완전 복원 요청은 기본값 아니오인 확인창을 요구하며 실제 차량 복원은 PC에서 실행하지 않습니다. SD가 바뀌거나 파일이 불명확하면 변경을 거부합니다. **루트 변경 버튼은 실제 차량용 SD만 대상으로 사용하세요.** Windows 실제 EXE 교체 시험은 아직 수행하지 않았으며, 릴리스 발행 및 차량 검증과 별개입니다.
+**SD 마커 관리:** 위저드 첫 화면에서 차량용 SD 최상위를 선택하면 마커 상태를 표시하고, 마지막 확인 단계에서 변경할 마커를 요약합니다. Windows의 이동식 FAT32 루트 중 확인된 DH 지도/설치 패키지 카드만 변경할 수 있습니다. DISABLE_GCS·UNINSTALL_GCS·KEEP_INSTALLER는 생성/해제, RESET_GCS_WATCHDOG·GCS_DIAG는 생성합니다. 완전 복원 요청은 기본값 아니오인 확인창을 요구하며 실제 차량 복원은 PC에서 실행하지 않습니다. SD가 바뀌거나 파일이 불명확하면 변경을 거부합니다. **루트 변경 버튼은 실제 차량용 SD만 대상으로 사용하세요.** 이 위저드의 Windows 실제 Tk 화면과 물리 SD 작업은 아직 검증하지 않았습니다. 헤드리스 상태·실행 계획 시험과 실제 차량 확인은 별개입니다.
 
-*(Python 소스에서 직접 실행하려면 `pip install cryptography` 후 `python tools/gui_builder.py` 또는 `python tools/build_sd_native.py --g80-dir <경로> --bridge-dir <브릿지폴더> --aa-dpi 190`을 실행하세요.)*
+*(Python 소스에서 직접 실행하려면 cryptography를 설치하고 브리지를 Linux/WSL의 src/hud_bridge/build_and_test.sh로 소스 빌드해 prebuilt/에 두거나 --bridge-dir로 지정한 뒤 실행하세요. 새 릴리스에는 별도 .so를 게시하지 않으며, Windows EXE에는 모두 포함됩니다.)*
 
 ### 방법 2: Linux / WSL2 CLI (소스에서 브릿지까지 직접 컴파일)
 

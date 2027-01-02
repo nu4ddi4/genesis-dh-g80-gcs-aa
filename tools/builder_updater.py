@@ -25,7 +25,7 @@ import uuid
 from builder_workflow import _firmware_or_card, _is_removable
 
 # Fork CalVer (YY.M.N), independent of the upstream source version.
-__version__ = "27.1.2"
+__version__ = "27.1.3"
 UPSTREAM_BASE = "emrdole-kr v1.2.3"
 REPOSITORY = "nu4ddi4/genesis-dh-g80-gcs-aa"
 RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"

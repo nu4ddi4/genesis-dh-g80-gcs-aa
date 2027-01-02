@@ -367,3 +367,448 @@ def set_sd_marker(snapshot: SDMarkerSnapshot, name: str, enabled: bool) -> SDMar
             path.unlink()
             remaining.remove(path)
     return _sd_revalidate(snapshot)
+# Direct SD writer: all file mutations are constrained to the selected removable
+# volume and a fixed, verified package allowlist.
+@dataclass(frozen=True)
+class SDWriteTarget:
+    root: Path
+    volume_serial: int
+    writable: bool
+    kind: str
+    free_bytes: int
+
+
+@dataclass(frozen=True)
+class SDWriteResult:
+    root: Path
+    backup: Path | None
+    files: int
+
+
+class SDWriteError(RuntimeError):
+    def __init__(self, cause: Exception, stage: Path, backup: Path | None):
+        self.stage = stage
+        self.backup = backup
+        super().__init__(f"SD 쓰기 실패: {cause}\n검증/복구 작업 폴더: {stage}\n이전 파일 보존 위치: {backup or '없음'}")
+
+
+_SD_OEM_APPUPGRADE_SHA256 = "ebe569cf954df306c37380ae8e7c1f79e64b9b2f67906abcd70519e878899246"
+_SD_PAYLOADS = (
+    "g80_overlay.tar", "g80_patch_v3.tar", "g80_manual_v16.tar",
+    "g80_18_upgrade.xml", "UIStateManagerDaemon_v30", "AppProjection_v28",
+    "APPNAVI_v25", "dhavn_wm_v18", "AppSettings_v11", "AppHomeMenu_v11",
+    "AppBtPhone_v11", "AppStandBy_v11", "libqmlstatusbarplugin_v13.so",
+    "liblinux-head-unit_v21.so", "libAAPMediaFramework_v21.so",
+    "libiPodController_v6.so", "librpmclient_v18.so", "asound_v27.conf",
+    "libaa_hud_bridge.so", "libnavi_tbt_guard.so", "boot_hook_v1.sh",
+    "post_boot_v1.sh", "recovery_guard_v1.sh",
+)
+_SD_DYNAMIC_PINS = frozenset((
+    "MD5_G80_OVERLAY_TAR", "MD5_G80_PATCH_V3_TAR", "MD5_G80_MANUAL_TAR",
+    "MD5_AA_HUD_BRIDGE_SO", "MD5_NAVI_TBT_GUARD_SO", "MD5_BOOT_HOOK_SH",
+    "MD5_POST_BOOT_SH", "MD5_RECOVERY_GUARD_SH", "MD5_APPUPGRADE_SH",
+))
+_SD_REQUIRED_PACKAGE = frozenset((*_SD_PAYLOADS, "install_gcs_v1.sh", "AppUpgrade",
+                                  "INSTALL_GCS_V1", "HOW_TO_INSTALL.txt"))
+_SD_PACKAGE_NAMES = _SD_REQUIRED_PACKAGE | {"AA_DPI.txt"}
+_SD_RETIRED_NAMES = {"AppUpgrade.installed", "INSTALL_GCS_V1.done"}
+_SD_METADATA = {"system volume information", "$recycle.bin", ".spotlight-v100",
+                ".trashes", ".fseventsd", ".ds_store"}
+_SD_COPY_CHUNK = 1024 * 1024
+_SD_SPACE_MARGIN = 4 * 1024 * 1024
+
+
+def _sd_template_root() -> Path:
+    import sys
+    return (Path(sys._MEIPASS) if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parent.parent) / "installer"
+
+
+def _sd_hash(path: Path) -> tuple[str, str, int]:
+    import hashlib
+    identity = _sd_identity(path)
+    md5, sha256 = hashlib.md5(), hashlib.sha256()
+    count = 0
+    with path.open("rb") as reader:
+        for block in iter(lambda: reader.read(_SD_COPY_CHUNK), b""):
+            md5.update(block)
+            sha256.update(block)
+            count += len(block)
+    if _sd_identity(path) != identity or count != identity[3]:
+        raise ValueError(f"검증 중 파일이 변경되었습니다: {path.name}")
+    return md5.hexdigest(), sha256.hexdigest(), count
+
+
+def _sd_root_entries(root: Path) -> dict[str, Path]:
+    entries = {}
+    for path in root.iterdir():
+        name = path.name.casefold()
+        if name in entries:
+            raise ValueError("대소문자만 다른 중복 파일이 있습니다.")
+        entries[name] = path
+    return entries
+
+
+def _sd_package_hashes(root: Path, *, prior: bool = False) -> dict[str, tuple[str, str, int]]:
+    """Verify the exact trusted installer structure, its 23 pins, scripts and marker.
+
+    Build-specific pins are rendered by the PC builder, so compare the remaining
+    script bytes to the bundled trusted template, rather than trusting arbitrary
+    assertions from an SD script. Older templates fail closed.
+    """
+    entries = _sd_root_entries(root)
+    template_root = _sd_template_root()
+    installer = entries.get("install_gcs_v1.sh")
+    if installer is None:
+        raise ValueError("검증 가능한 설치 패키지가 아닙니다.")
+    raw = _sd_read_bounded(installer, 1024 * 1024)
+    template = (template_root / "install_gcs_v1.sh").read_bytes().replace(b"\r\n", b"\n")
+    pin_re = re.compile(rb'^([A-Z0-9_]+)="([0-9a-f]{32})"$', re.M)
+
+    def normalize(data):
+        pins = {}
+        def replace(match):
+            key = match[1].decode()
+            if key not in _SD_DYNAMIC_PINS:
+                return match[0]
+            if key in pins:
+                raise ValueError("중복 패키지 검증 핀")
+            pins[key] = match[2].decode()
+            return match[1] + b'="<PIN>"'
+        normalized = pin_re.sub(replace, data)
+        if set(pins) != _SD_DYNAMIC_PINS:
+            raise ValueError("패키지 검증 핀 누락")
+        return normalized, pins
+
+    normalized, pins = normalize(raw)
+    if normalized != normalize(template)[0]:
+        raise ValueError("현재 빌더에서 검증할 수 없는 설치 스크립트입니다.")
+
+    checks = {}
+    for match in re.finditer(rb'verify_md5\s+"\$OUTBASE/([^"]+)"\s+"([^"]+)"', raw):
+        name, want = match[1].decode(), match[2].decode()
+        if name in checks:
+            raise ValueError("중복 패키지 파일")
+        checks[name] = pins[want[1:]] if want.startswith("$") else want
+    if set(checks) != set(_SD_PAYLOADS):
+        raise ValueError("패키지 검증 대상이 올바르지 않습니다.")
+
+    expected_names = {name.casefold() for name in _SD_PACKAGE_NAMES}
+    if not prior and (set(entries) - expected_names or any(path.name not in _SD_PACKAGE_NAMES for path in entries.values())):
+        raise ValueError("PC 패키지 폴더에 알 수 없는 파일이 있습니다.")
+    result = {}
+
+    def verify(name, *, md5=None, data=None):
+        path = entries.get(name.casefold())
+        if path is None:
+            raise ValueError(f"패키지 파일 누락: {name}")
+        digest = _sd_hash(path)
+        if md5 is not None and digest[0] != md5:
+            raise ValueError(f"패키지 MD5 불일치: {name}")
+        if data is not None and _sd_read_bounded(path, len(data)) != data:
+            raise ValueError(f"패키지 파일 불일치: {name}")
+        result[path.name] = digest
+
+    for name, digest in checks.items():
+        script = name in ("boot_hook_v1.sh", "post_boot_v1.sh", "recovery_guard_v1.sh")
+        verify(name, md5=digest, data=(template_root/name).read_bytes().replace(b"\r\n", b"\n") if script else None)
+    verify("install_gcs_v1.sh", data=raw)
+    app_names = ["AppUpgrade"]
+    marker_names = ["INSTALL_GCS_V1"]
+    if prior:
+        app_names += ["AppUpgrade.installed"]
+        marker_names += ["INSTALL_GCS_V1.done"]
+        # Active stock may coexist with a retired verified patch.
+        app_names = [name for name in app_names if name.casefold() in entries and
+                     _sd_hash(entries[name.casefold()])[1] != _SD_OEM_APPUPGRADE_SHA256]
+        marker_names = [name for name in marker_names if name.casefold() in entries]
+    if not app_names or not marker_names:
+        raise ValueError("패키지 실행 진입점/마커 누락")
+    app_data = (template_root / "AppUpgrade").read_bytes().replace(b"\r\n", b"\n")
+    for name in app_names:
+        verify(name, md5=pins["MD5_APPUPGRADE_SH"], data=app_data)
+    for name in marker_names:
+        verify(name, data=b"INSTALL_V1\n")
+
+    guide = entries.get("how_to_install.txt")
+    if guide is not None:
+        guide_text = _sd_read_bounded(guide, 65536)
+        if not guide_text.startswith(b"Genesis DH (DIS 2.0) -> G80 2018 GCS + Android Auto"):
+            raise ValueError("알 수 없는 설치 가이드입니다.")
+        verify("HOW_TO_INSTALL.txt", data=guide_text)
+    elif not prior:
+        raise ValueError("설치 가이드 누락")
+    dpi = entries.get("aa_dpi.txt")
+    if dpi is not None:
+        data = _sd_read_bounded(dpi, 16)
+        if not re.fullmatch(rb"(?:1[0-9]{2}|2[0-5][0-9]|260)\r?\n?", data):
+            raise ValueError("DPI 파일이 올바르지 않습니다.")
+        verify("AA_DPI.txt", data=data)
+    return result
+
+
+def _sd_partition_metadata(root: Path) -> tuple[int, int, int]:
+    """Read partition metadata only; open with zero requested access, never raw write."""
+    import ctypes
+    import struct
+    from ctypes import wintypes
+    if os.name != "nt":
+        raise ValueError("SD 파티션 확인은 Windows에서만 지원합니다.")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    kernel.DeviceIoControl.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    volume = "\\\\.\\" + str(root)[:2]
+    handle = kernel.CreateFileW(volume, 0, 7, None, 3, 0, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise OSError(ctypes.get_last_error(), "SD 파티션 정보를 열지 못했습니다.")
+    try:
+        data = ctypes.create_string_buffer(256)
+        count = wintypes.DWORD()
+        # IOCTL_DISK_GET_PARTITION_INFO_EX: read metadata, FILE_ANY_ACCESS.
+        if not kernel.DeviceIoControl(handle, 0x00070048, None, 0, data, len(data), ctypes.byref(count), None):
+            raise OSError(ctypes.get_last_error(), "SD 파티션 정보를 읽지 못했습니다.")
+        if count.value < 33:
+            raise ValueError("SD 파티션 정보가 불완전합니다.")
+        raw = data.raw
+        return struct.unpack_from("<i", raw, 0)[0], struct.unpack_from("<q", raw, 8)[0], raw[32]
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _check_sd_mbr(metadata: tuple[int, int, int]) -> None:
+    style, offset, part_type = metadata
+    if style != 0 or offset <= 0 or part_type not in (11, 12):
+        raise ValueError("차량용 SD는 정상 MBR/FAT32 파티션(오프셋 0 초과, 타입 0B/0C)이 필요합니다. 자동 포맷하지 않습니다.")
+
+
+def inspect_sd_write_target(selection: str | Path) -> SDWriteTarget:
+    root, serial, writable = _sd_volume_info(selection)
+    _check_sd_mbr(_sd_partition_metadata(root))
+    entries = _sd_root_entries(root)
+    if ".lge.upgrade.xml" in entries:
+        _recognized_sd_root(root)
+        kind = "map"
+    elif set(entries) <= _SD_METADATA:
+        kind = "blank"
+    else:
+        _sd_package_hashes(root, prior=True)
+        # A dedicated package card must not also contain stock firmware/map paths.
+        if set(entries) & {"map", "data", "bin", "lib", "hu", ".ver"}:
+            raise ValueError("지원하는 DH 순정 SD 버전 정보를 확인할 수 없습니다.")
+        kind = "package"
+    free = shutil.disk_usage(root).free
+    if _sd_volume_info(root) != (root, serial, writable):
+        raise ValueError("검사 중 SD 카드가 변경되었습니다.")
+    return SDWriteTarget(root, serial, writable, kind, free)
+
+
+def _sd_write_recheck(target: SDWriteTarget) -> None:
+    if not target.writable or _sd_volume_info(target.root) != (target.root, target.volume_serial, True):
+        raise ValueError("SD 카드가 변경되었거나 읽기 전용입니다.")
+
+
+def _sd_check_work_parent(path: Path, target: SDWriteTarget) -> None:
+    if path == target.root:
+        return
+    if path.parent != target.root or not re.fullmatch(r"\.dh_gcs_(?:stage|backup)_[0-9a-f]{32}", path.name):
+        raise ValueError("SD 작업 폴더 경로가 올바르지 않습니다.")
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or not _no_reparse(info):
+        raise ValueError("SD 작업 폴더가 일반 폴더가 아닙니다.")
+
+
+def _sd_copy_checked(source: Path, destination: Path, expected: tuple[str, str, int],
+                     target: SDWriteTarget) -> None:
+    _sd_write_recheck(target)
+    import hashlib
+    _sd_check_work_parent(destination.parent, target)
+    identity = _sd_identity(source)
+    md5, sha256, count = hashlib.md5(), hashlib.sha256(), 0
+    with source.open("rb") as reader, destination.open("xb") as writer:
+        for block in iter(lambda: reader.read(_SD_COPY_CHUNK), b""):
+            writer.write(block)
+            md5.update(block)
+            sha256.update(block)
+            count += len(block)
+        writer.flush()
+        os.fsync(writer.fileno())
+    _sd_write_recheck(target)
+    _sd_check_work_parent(destination.parent, target)
+    if (_sd_identity(source) != identity or (md5.hexdigest(), sha256.hexdigest(), count) != expected
+            or _sd_hash(destination) != expected):
+        raise ValueError(f"복사 검증 실패: {source.name}")
+
+
+def _sd_move(source: Path, destination: Path, target: SDWriteTarget) -> None:
+    _sd_write_recheck(target)
+    _sd_check_work_parent(source.parent, target)
+    _sd_check_work_parent(destination.parent, target)
+    if not _sd_regular(source) or _sd_has_entry(destination):
+        raise ValueError(f"파일 이동 충돌: {source.name}")
+    # Windows rename is non-overwriting; destination is also checked before
+    # the call. All paths are in a single selected FAT32 volume.
+    source.rename(destination)
+
+
+def _sd_hidden_dir(path: Path) -> None:
+    path.mkdir()
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        setter = ctypes.windll.kernel32.SetFileAttributesW
+        setter.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+        setter.restype = wintypes.BOOL
+        if not setter(str(path), 0x2):
+            raise OSError("SD 작업 폴더를 숨길 수 없습니다.")
+
+
+def copy_verified_package_to_sd(package: Path, target: SDWriteTarget, *, progress) -> SDWriteResult:
+    package = Path(package).resolve(strict=True)
+    if package == target.root or target.root in package.parents or _is_removable(package):
+        raise ValueError("PC에 저장된 검증 패키지만 선택하세요.")
+    _sd_write_recheck(target)
+    current = inspect_sd_write_target(target.root)
+    if current.kind != target.kind or current.volume_serial != target.volume_serial:
+        raise ValueError("SD 종류가 변경되었습니다. 다시 선택하세요.")
+    progress(0, "PC 패키지 다시 검증")
+    source = _sd_package_hashes(package)
+    entries = _sd_root_entries(target.root)
+    old = {}
+    stock = entries.get("appupgrade")
+    stock_backup = entries.get("appupgrade.stock.bak")
+    if stock_backup is not None:
+        if current.kind != "map" or _sd_hash(stock_backup)[1] != _SD_OEM_APPUPGRADE_SHA256:
+            raise ValueError("기존 순정 AppUpgrade 백업이 확인된 원본과 다릅니다.")
+    if stock is not None and _sd_hash(stock)[1] == _SD_OEM_APPUPGRADE_SHA256:
+        if current.kind != "map":
+            raise ValueError("순정 AppUpgrade는 DH 지도 SD에서만 지원합니다.")
+        old[stock.name] = _sd_hash(stock)
+    else:
+        stock = None
+
+    # No unknown collisions: require complete prior package verification before
+    # replacing any nonidentical file or retired trigger. Identical files can
+    # be retained (except trigger files which must be disarmed during publish).
+    source_by_key = {name.casefold(): value for name, value in source.items()}
+    package_keys = {name.casefold() for name in _SD_PACKAGE_NAMES | _SD_RETIRED_NAMES}
+    conflicts = []
+    for key in package_keys & set(entries):
+        path = entries[key]
+        digest = _sd_hash(path)
+        if path.name in old:
+            continue
+        if key in source_by_key and source_by_key[key] == digest:
+            old[path.name] = digest
+        else:
+            conflicts.append(path)
+    if conflicts:
+        prior_hashes = _sd_package_hashes(target.root, prior=True)
+        for path in conflicts:
+            if path.name not in prior_hashes:
+                raise ValueError(f"알 수 없는 기존 파일 충돌: {path.name}")
+            old[path.name] = prior_hashes[path.name]
+    if current.kind == "map" and stock is None and stock_backup is None:
+        raise ValueError("확인된 순정 AppUpgrade 또는 백업이 없습니다. 수동 확인이 필요합니다.")
+
+    needs_backup = stock is not None and stock_backup is None
+    total = sum(item[2] for item in source.values())
+    if needs_backup:
+        total += old[stock.name][2]
+    if current.free_bytes < total + _SD_SPACE_MARGIN:
+        raise ValueError("SD 카드의 여유 공간이 부족합니다.")
+    _sd_write_recheck(target)
+
+    token = uuid.uuid4().hex
+    stage = target.root / (".dh_gcs_stage_" + token)
+    backup = target.root / (".dh_gcs_backup_" + token)
+    moved_old = []
+    published = []
+    made_backup = False
+    root_started = False
+    trigger_keys = {"appupgrade", "appupgrade.installed", "install_gcs_v1", "install_gcs_v1.done"}
+    try:
+        _sd_hidden_dir(stage)
+        for index, (name, digest) in enumerate(source.items(), 1):
+            progress(5 + 60 * index // len(source), f"SD 임시 복사 검증: {name}")
+            _sd_copy_checked(package / name, stage / name, digest, target)
+
+        if needs_backup:
+            _sd_copy_checked(stock, stage / "AppUpgrade.stock.bak", old[stock.name], target)
+        _sd_write_recheck(target)
+        if _sd_root_entries(target.root) != {**entries, stage.name.casefold(): stage}:
+            raise ValueError("SD 루트 항목이 변경되었습니다.")
+        for name, digest in old.items():
+            if _sd_hash(target.root / name) != digest:
+                raise ValueError(f"기존 파일이 변경되었습니다: {name}")
+        if stock_backup is not None and _sd_hash(stock_backup)[1] != _SD_OEM_APPUPGRADE_SHA256:
+            raise ValueError("순정 백업이 변경되었습니다.")
+
+        if old:
+            _sd_hidden_dir(backup)
+            made_backup = True
+        # Disable active patch entry first, then install marker. Rename old
+        # files without deletion, even when bytes are identical.
+        order = sorted(old, key=lambda name: (0 if name.casefold() == "appupgrade" else
+                                              1 if name.casefold() == "install_gcs_v1" else 2, name))
+        root_started = True
+        if needs_backup:
+            _sd_move(stage/"AppUpgrade.stock.bak", target.root/"AppUpgrade.stock.bak", target)
+            if _sd_hash(target.root/"AppUpgrade.stock.bak")[1] != _SD_OEM_APPUPGRADE_SHA256:
+                raise ValueError("순정 AppUpgrade 백업 검증 실패")
+        for name in order:
+            _sd_move(target.root/name, backup/name, target)
+            moved_old.append(name)
+            if _sd_hash(backup/name) != old[name]:
+                raise ValueError(f"이전 파일 보존 검증 실패: {name}")
+
+        names = sorted(source, key=lambda name: (2 if name.casefold() == "appupgrade" else
+                                                 1 if name.casefold() == "install_gcs_v1" else 0, name))
+        for index, name in enumerate(names, 1):
+            progress(65 + 30 * index // len(names), f"SD 패키지 반영: {name}")
+            _sd_move(stage/name, target.root/name, target)
+            published.append(name)
+            if _sd_hash(target.root/name) != source[name]:
+                raise ValueError(f"최종 검증 실패: {name}")
+        _sd_write_recheck(target)
+        for name, digest in source.items():
+            if _sd_hash(target.root/name) != digest:
+                raise ValueError(f"최종 재검증 실패: {name}")
+        _sd_write_recheck(target)
+        if current.kind == "map" and _sd_hash(target.root/"AppUpgrade.stock.bak")[1] != _SD_OEM_APPUPGRADE_SHA256:
+            raise ValueError("최종 순정 백업 검증 실패")
+        _sd_write_recheck(target)
+        _sd_check_work_parent(stage, target)
+        stage.rmdir()  # Only our now-empty stage; never recursive deletion.
+    except Exception as exc:
+        # Roll back in reverse publications; restore old trigger(s) last, only
+        # when every earlier restoration was successful. Never write to a new card.
+        if root_started:
+            rollback_ok = True
+            for name in reversed(published):
+                try:
+                    _sd_move(target.root/name, stage/name, target)
+                except Exception:
+                    rollback_ok = False
+            # If the newly published active trigger could not be removed,
+            # do not mix old payloads into a still-active new package.
+            active_new = any(name.casefold() == "appupgrade" for name in published)
+            for name in reversed(moved_old):
+                if active_new and not rollback_ok:
+                    continue
+                if name.casefold() in trigger_keys and not rollback_ok:
+                    continue
+                try:
+                    _sd_move(backup/name, target.root/name, target)
+                    if _sd_hash(target.root/name) != old[name]:
+                        rollback_ok = False
+                except Exception:
+                    rollback_ok = False
+        raise SDWriteError(exc, stage, backup if made_backup else None) from exc
+    progress(100, "SD 복사 및 전체 SHA-256 검증 완료")
+    return SDWriteResult(target.root, backup if made_backup else None, len(source))
